@@ -24,9 +24,11 @@ type UserAggregatorParams struct {
 	Strategies          turns.UserTurnStrategies
 	UserTurnStopTimeout time.Duration
 	UserIdleTimeout     time.Duration
+	UserWaitingTimeout  time.Duration
 	OnUserTurnStarted   func()
 	OnUserTurnStopped   func(text string)
 	OnUserIdle          func()
+	OnUserWaiting       func(quietFor time.Duration)
 	OnUserMuteChanged   func(muted bool)
 	OnUserBackchannel   func(text string)
 	EmptyUserTurn       *turns.EmptyUserTurnConfig
@@ -88,6 +90,9 @@ func NewLLMUserAggregatorWithParams(c *llm.Context, params UserAggregatorParams)
 	})
 	u.idle = NewUserIdleController(params.UserIdleTimeout, func() {
 		_ = u.QueueFrame(newSelfFrame(selfUserIdle, 0, nil), frames.Downstream)
+	})
+	u.idle.SetUserWaiting(params.UserWaitingTimeout, func(quietFor time.Duration) {
+		_ = u.QueueFrame(newSelfFrame(selfUserWaiting, 0, quietFor), frames.Downstream)
 	})
 	return u
 }
@@ -236,6 +241,12 @@ func (u *LLMUserAggregator) handleSelf(f *selfFrame) error {
 			u.params.OnUserIdle()
 		}
 		return u.PushFrame(frames.NewUserIdleTimeoutFrame(), frames.Downstream)
+	case selfUserWaiting:
+		quietFor, _ := f.payload.(time.Duration)
+		if u.params.OnUserWaiting != nil {
+			u.params.OnUserWaiting(quietFor)
+		}
+		return u.BroadcastFrame(nil, func() frames.Frame { return frames.NewUserWaitingFrame(quietFor) })
 	}
 	return nil
 }

@@ -432,6 +432,57 @@ func newSmartVAD(sock string) (*vad.VADInputProcessor, func(), error) {
 }
 ```
 
+## LLM turn completion
+
+Import path: `.../src/turns/user_stop/llm_turn_completion`.
+
+```text
+func New(cfg Config) *Extension
+func DefaultConfig() Config
+```
+
+The extension lets the LLM judge whether the user has finished: it adds `Instructions` (or `Config.Instructions`) to the system instruction, and reads the marker that opens each reply. It sits closest to the service (order -1). The markers, the config fields and the behaviour are those of `aggregators.UserTurnCompletionProcessor`, which now runs this extension as a processor; see the [aggregators reference](aggregators.md#user-turn-completion).
+
+```go
+func withTurnCompletion(svc *llmservice.Service) error {
+	cfg := llm_turn_completion.DefaultConfig()
+	cfg.IncompleteShortTimeout = 3 * time.Second
+	return svc.AddExtension(llm_turn_completion.New(cfg))
+}
+```
+
+## Wait reassurance
+
+Import path: `.../src/turns/waitreassurance`.
+
+```text
+func New(cfg Config) *Extension
+
+type Config struct {
+	Interval    time.Duration
+	Instruction string
+	Prompt      string
+	SilentMark  string
+}
+```
+
+The extension keeps a call from going silent while the user waits on background work: an asynchronous function call (`CancelOnInterruption: false`) or a delegation to an [LLM with a backend](../guides/llm-with-backend.md). Attach it to a text LLM.
+
+| Field | Default | Meaning |
+| --- | --- | --- |
+| `Interval` | 10 s (`DefaultInterval`) | Quiet time, with background work in progress, before the LLM is asked whether to say something. Sent at start as `UserWaitingTimeoutUpdateFrame`, so the user aggregator needs no `UserWaitingTimeout` of its own. |
+| `Instruction` | `Instruction` | Added to the system instruction. `{mark}` is replaced by the silent mark. |
+| `Prompt` | `Prompt` | Developer message appended on each `UserWaitingFrame`, with `RunLLM`. `{quiet_secs}` is replaced by the quiet time in whole seconds. |
+| `SilentMark` | `∅` (`SilentMark`) | What the model answers to say nothing. |
+
+A reply that opens with the mark is dropped before anything downstream sees it, so nothing is spoken or written to the context. The extension broadcasts an `LLMMarkerResponseFrame` of kind `silent` instead, on which the user aggregator starts the interval over. A spoken reassurance starts it over through the bot's speech.
+
+```go
+func withWaitReassurance(svc *llmservice.Service) error {
+	return svc.AddExtension(waitreassurance.New(waitreassurance.Config{Interval: 8 * time.Second}))
+}
+```
+
 ## Next steps
 
 - [Turn-taking guide](../guides/turn-taking.md): choosing and tuning strategies.

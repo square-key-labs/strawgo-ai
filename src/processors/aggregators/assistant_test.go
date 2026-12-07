@@ -2,6 +2,8 @@ package aggregators
 
 import (
 	"context"
+	"fmt"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -623,6 +625,84 @@ func TestToolChangeMessages(t *testing.T) {
 		}
 		if len(notes) != 1 || !strings.Contains(notes[0], "added and may now be called: `book`") || !strings.Contains(notes[0], "removed and should not be called: `lookup`") {
 			t.Fatalf("expected one tool change message, got %q", notes)
+		}
+	}
+}
+
+type gateObserver struct {
+	text    string
+	reached chan struct{}
+	release chan struct{}
+}
+
+func (g *gateObserver) OnProcessFrame(_ string, f frames.Frame, _ frames.FrameDirection) {
+	if t, ok := f.(*frames.TextFrame); ok && t.Text == g.text {
+		close(g.reached)
+		<-g.release
+	}
+}
+
+func (g *gateObserver) OnPushFrame(string, frames.Frame, frames.FrameDirection) {}
+
+func TestAssistantAggregator_InterruptionKeepsOvertakenWordsInInterruptedTurn(t *testing.T) {
+	c := llm.NewContext(llm.User("when does the pool open"))
+	var stops []string
+	a, down, _ := startAssistantWith(t, c, &AssistantAggregatorParams{OnAssistantTurnStopped: func(text string, interrupted bool) {
+		stops = append(stops, fmt.Sprintf("%s|%v", text, interrupted))
+	}})
+	gate := &gateObserver{text: "gate", reached: make(chan struct{}), release: make(chan struct{})}
+	a.SetObserver(gate)
+
+	_ = a.QueueFrame(frames.NewLLMFullResponseStartFrame(), frames.Downstream)
+	speakWords(a, "c1", "The", "pool", "opens")
+	_ = a.QueueFrame(frames.NewTextFrame("gate"), frames.Downstream)
+	<-gate.reached
+	speakWords(a, "c1", "at", "six")
+	_ = a.QueueFrame(frames.NewInterruptionFrame(), frames.Downstream)
+	close(gate.release)
+	settle(t, a, down)
+
+	_ = a.QueueFrame(frames.NewLLMFullResponseStartFrame(), frames.Downstream)
+	speakWords(a, "c2", "We", "close", "at", "nine.")
+	_ = a.QueueFrame(frames.NewLLMFullResponseEndFrame(), frames.Downstream)
+	settle(t, a, down)
+
+	if got := assistantTexts(c); !slices.Equal(got, []string{"The pool opens at six", "We close at nine."}) {
+		t.Fatalf("assistant messages = %q", got)
+	}
+	if want := []string{"The pool opens at six|true", "We close at nine.|false"}; !slices.Equal(stops, want) {
+		t.Fatalf("turn stops = %q", stops)
+	}
+}
+
+func TestAssistantAggregator_InterruptionWithNoOpenTurnWritesNothing(t *testing.T) {
+	c := llm.NewContext(llm.User("hi"))
+	a, down, _ := startAssistantWith(t, c, nil)
+	sendAsst(t, a, down, frames.NewLLMFullResponseStartFrame())
+	sendAsst(t, a, down, frames.NewLLMTextFrame("Hello there!"))
+	sendAsst(t, a, down, frames.NewLLMFullResponseEndFrame())
+	sendAsst(t, a, down, frames.NewInterruptionFrame())
+	if got := assistantTexts(c); !slices.Equal(got, []string{"Hello there!"}) {
+		t.Fatalf("assistant messages = %q", got)
+	}
+}
+
+func TestAssistantAggregator_GroupWaitsForCallsSettlingOneAfterAnother(t *testing.T) {
+	c := llm.NewContext(llm.User("book both"))
+	a, down, up := startAssistantWith(t, c, nil)
+	_ = a.QueueFrame(frames.NewFunctionCallsStartedFrame([]frames.FunctionCallInfo{{ToolCallID: "a", FunctionName: "book"}, {ToolCallID: "b", FunctionName: "book"}}), frames.Downstream)
+	systemBarrier(t, a, down)
+	for _, id := range []string{"a", "b"} {
+		ip := frames.NewFunctionCallInProgressFrame(id, "book", nil, true)
+		ip.GroupID = "g"
+		sendAsst(t, a, down, ip)
+		sendAsst(t, a, down, frames.NewFunctionCallResultFrame(id, "book", "ok", nil))
+		want := 0
+		if id == "b" {
+			want = 1
+		}
+		if n := countNamed(up.get(), "LLMContextFrame"); n != want {
+			t.Fatalf("after %s: %d inferences, want %d", id, n, want)
 		}
 	}
 }

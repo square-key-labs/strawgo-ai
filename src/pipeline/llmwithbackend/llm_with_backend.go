@@ -115,12 +115,25 @@ func New(frontend, backend *llmservice.Service, opts ...Option) *LLMWithBackend 
 	}
 	w.tool = w.strategy.Tool()
 	w.tool.Name = DelegateToolName
-	frontend.AppendSystemInstruction(w.FrontendInstruction())
-	frontend.AddBuiltinTool(w.tool)
-	frontend.AddRequestObserver(w.observeRequest)
-	frontend.RegisterFunction(DelegateToolName, w.delegate, w.delegateOptions)
+	if err := frontend.AddExtension(&pairingExtension{w: w}); err != nil {
+		panic("llmwithbackend: " + err.Error())
+	}
 	return w
 }
+
+type pairingExtension struct {
+	w *LLMWithBackend
+}
+
+func (p *pairingExtension) Order() int { return 0 }
+
+func (p *pairingExtension) SystemInstruction() string { return p.w.FrontendInstruction() }
+
+func (p *pairingExtension) BuiltinTools(map[string]llm.FunctionOptions) []llmservice.BuiltinTool {
+	return []llmservice.BuiltinTool{{Schema: p.w.tool, Handler: p.w.delegate, Options: p.w.delegateOptions}}
+}
+
+func (p *pairingExtension) ObserveRequest(snapshot llm.Snapshot) { p.w.observeRequest(snapshot) }
 
 func (w *LLMWithBackend) Frontend() *llmservice.Service { return w.Service }
 

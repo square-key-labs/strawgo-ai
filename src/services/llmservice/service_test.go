@@ -7,6 +7,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"runtime"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -1927,5 +1928,266 @@ func TestBuiltinToolsAndInstructionsReachOnlyTheRequest(t *testing.T) {
 	}
 	if _, _, ok := h.svc.LookupFunction("missing"); ok {
 		t.Fatal("LookupFunction found an unregistered function")
+	}
+}
+
+func workFrames(fs []frames.Frame, id string) []string {
+	var out []string
+	for _, f := range fs {
+		switch w := f.(type) {
+		case *frames.BackgroundWorkStartedFrame:
+			if w.WorkID == id {
+				out = append(out, "started")
+			}
+		case *frames.BackgroundWorkFinishedFrame:
+			if w.WorkID == id {
+				out = append(out, "finished")
+			}
+		case *frames.FunctionCallInProgressFrame:
+			if w.ToolCallID == id {
+				out = append(out, "in-progress")
+			}
+		case *frames.FunctionCallResultFrame:
+			if w.ToolCallID == id {
+				out = append(out, "result")
+			}
+		case *frames.FunctionCallCancelFrame:
+			if w.ToolCallID == id {
+				out = append(out, "cancel")
+			}
+		}
+	}
+	return out
+}
+
+func TestAsyncCallsAreBackgroundWork(t *testing.T) {
+	cases := []struct {
+		name      string
+		opts      llm.FunctionOptions
+		interrupt bool
+		want      string
+	}{
+		{"async call", llm.FunctionOptions{}, false, "in-progress started result finished"},
+		{"async call survives interruption", llm.FunctionOptions{}, true, "in-progress started result finished"},
+		{"interruptible call", llm.FunctionOptions{CancelOnInterruption: true}, false, "in-progress result"},
+		{"interrupted call", llm.FunctionOptions{CancelOnInterruption: true}, true, "in-progress cancel"},
+		{"cancelled by the model", llm.FunctionOptions{CancellableByLLM: true}, false, "in-progress started cancel finished"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			h := newHarness(t, toolCallStream(llm.ToolCall{ID: "c1", Name: "work"}), nil)
+			entered := make(chan struct{})
+			release := make(chan struct{})
+			h.svc.RegisterFunction("work", func(ctx context.Context, _ llm.FunctionCallParams) (llm.FunctionResult, error) {
+				close(entered)
+				select {
+				case <-release:
+					return llm.FunctionResult{Value: "done"}, nil
+				case <-ctx.Done():
+					return llm.FunctionResult{}, ctx.Err()
+				}
+			}, tc.opts)
+			h.generate(t, llm.NewContext())
+			<-entered
+			switch {
+			case tc.interrupt:
+				h.queue(t, frames.NewInterruptionFrame())
+				h.down.waitForType(t, is[*frames.InterruptionFrame], "interruption")
+				if !tc.opts.CancelOnInterruption {
+					close(release)
+				}
+			case tc.opts.CancellableByLLM:
+				h.svc.callsMu.Lock()
+				rc := h.svc.calls["c1"]
+				rc.cancelledByLLM = true
+				h.svc.callsMu.Unlock()
+				rc.cancel()
+			default:
+				close(release)
+			}
+			n := len(strings.Fields(tc.want))
+			for _, side := range []*capture{h.down, h.up} {
+				fs := side.waitFor(t, "settled", func(fs []frames.Frame) bool { return len(workFrames(fs, "c1")) >= n })
+				time.Sleep(10 * time.Millisecond)
+				if got := strings.Join(workFrames(side.all(), "c1"), " "); got != tc.want {
+					t.Fatalf("%s = %q, want %q (%v)", side.name, got, tc.want, names(fs))
+				}
+			}
+		})
+	}
+}
+
+type journal struct {
+	mu      sync.Mutex
+	entries []string
+}
+
+func (j *journal) add(s string) {
+	j.mu.Lock()
+	j.entries = append(j.entries, s)
+	j.mu.Unlock()
+}
+
+func (j *journal) all() []string {
+	j.mu.Lock()
+	defer j.mu.Unlock()
+	return append([]string(nil), j.entries...)
+}
+
+type layer struct {
+	name  string
+	order int
+	j     *journal
+	host  Host
+	drop  string
+}
+
+func (l *layer) Order() int                { return l.order }
+func (l *layer) SystemInstruction() string { return "from " + l.name }
+func (l *layer) Attach(h Host)             { l.host = h }
+
+func (l *layer) ProcessFrame(f frames.Frame, _ frames.FrameDirection) {
+	if _, ok := f.(*frames.LLMContextFrame); ok {
+		l.j.add("process " + l.name)
+	}
+}
+
+func (l *layer) FilterPushFrame(f frames.Frame, d frames.FrameDirection) []frames.Frame {
+	if t, ok := f.(*frames.LLMTextFrame); ok && d == frames.Downstream {
+		l.j.add("filter " + l.name + " " + t.Text)
+		return []frames.Frame{frames.NewLLMTextFrame(t.Text + "+" + l.name)}
+	}
+	return []frames.Frame{f}
+}
+
+func (l *layer) FilterFunctionCalls(calls []llm.ToolCall) []llm.ToolCall {
+	var kept []llm.ToolCall
+	for _, c := range calls {
+		if c.Name != l.drop {
+			kept = append(kept, c)
+		}
+	}
+	return kept
+}
+
+func texts(fs []frames.Frame) []string {
+	var out []string
+	for _, f := range ofType[*frames.LLMTextFrame](fs) {
+		out = append(out, f.Text)
+	}
+	return out
+}
+
+func TestExtensionsWrapTheServiceInOrder(t *testing.T) {
+	var gotSettings llm.Settings
+	h := newHarness(t, func(_ context.Context, _ llm.Snapshot, s llm.Settings, emit func(llm.Event)) error {
+		gotSettings = s
+		emit(llm.TextDelta{Text: "hi"})
+		return nil
+	}, nil, WithSettings(llm.Settings{SystemInstruction: "Be brief."}))
+	j := &journal{}
+	outer := &layer{name: "outer", order: 5, j: j}
+	inner := &layer{name: "inner", order: -5, j: j}
+	middle := &layer{name: "middle", j: j}
+	for _, ext := range []Extension{outer, inner, middle} {
+		if err := h.svc.AddExtension(ext); err != nil {
+			t.Fatal(err)
+		}
+	}
+	h.generate(t, llm.NewContext(llm.User("u")))
+	fs := h.drain(t)
+
+	if got := texts(fs); strings.Join(got, ",") != "hi+inner+middle+outer" {
+		t.Fatalf("texts = %q", got)
+	}
+	want := "process outer,process middle,process inner,filter inner hi,filter middle hi+inner,filter outer hi+inner+middle"
+	if got := strings.Join(j.all(), ","); got != want {
+		t.Fatalf("journal = %s", got)
+	}
+	if gotSettings.SystemInstruction != "Be brief.\n\nfrom inner\n\nfrom middle\n\nfrom outer" {
+		t.Fatalf("instruction = %q", gotSettings.SystemInstruction)
+	}
+
+	middle.host.Push(frames.NewLLMTextFrame("own"), frames.Downstream)
+	h.down.waitFor(t, "own text", func(fs []frames.Frame) bool {
+		return slices.Contains(texts(fs), "own+outer")
+	})
+}
+
+func TestExtensionBelongsToOneService(t *testing.T) {
+	ext := &layer{name: "x", j: &journal{}}
+	a := New(&fakeProvider{name: "a"})
+	b := New(&fakeProvider{name: "b"})
+	if err := a.AddExtension(ext); err != nil {
+		t.Fatal(err)
+	}
+	if err := a.AddExtension(ext); err == nil {
+		t.Fatal("attaching twice to the same service must fail")
+	}
+	if err := b.AddExtension(ext); !errors.Is(err, ErrExtensionAttached) {
+		t.Fatalf("second service err = %v", err)
+	}
+}
+
+func TestExtensionFiltersAndRunsFunctionCalls(t *testing.T) {
+	h := newHarness(t, toolCallStream(llm.ToolCall{ID: "k1", Name: "keep"}, llm.ToolCall{ID: "d1", Name: "dropped"}), nil)
+	for _, name := range []string{"keep", "dropped", "own"} {
+		h.svc.RegisterFunction(name, func(_ context.Context, p llm.FunctionCallParams) (llm.FunctionResult, error) {
+			return llm.FunctionResult{Value: p.FunctionName}, nil
+		}, llm.FunctionOptions{CancelOnInterruption: true})
+	}
+	inner := &layer{name: "inner", order: -1, j: &journal{}, drop: "own"}
+	outer := &layer{name: "outer", order: 1, j: &journal{}, drop: "dropped"}
+	_ = h.svc.AddExtension(inner)
+	_ = h.svc.AddExtension(outer)
+
+	h.generate(t, llm.NewContext())
+	h.down.waitForType(t, resultFor("k1"), "kept result")
+
+	c := llm.NewContext()
+	outer.host.RunCalls(c, []llm.ToolCall{{ID: "o1", Name: "own"}})
+	h.down.waitForType(t, resultFor("o1"), "own result from the outermost extension")
+	inner.host.RunCalls(c, []llm.ToolCall{{ID: "o2", Name: "own"}, {ID: "o3", Name: "dropped"}})
+	h.down.waitForType(t, resultFor("o2"), "own call passes the inner extension's own filter")
+	all := h.drain(t)
+	for _, id := range []string{"d1", "o3"} {
+		if indexOf(all, resultFor(id)) >= 0 || indexOf(all, func(f frames.Frame) bool {
+			ip, ok := f.(*frames.FunctionCallInProgressFrame)
+			return ok && ip.ToolCallID == id
+		}) >= 0 {
+			t.Fatalf("dropped call %s reached the pipeline: %v", id, names(all))
+		}
+	}
+}
+
+func TestExtensionCancelsInferenceInProgress(t *testing.T) {
+	streaming := make(chan struct{})
+	h := newHarness(t, func(ctx context.Context, _ llm.Snapshot, _ llm.Settings, emit func(llm.Event)) error {
+		emit(llm.TextDelta{Text: "partial"})
+		close(streaming)
+		<-ctx.Done()
+		emit(llm.TextDelta{Text: "late"})
+		return ctx.Err()
+	}, nil)
+	ext := &layer{name: "x", j: &journal{}}
+	_ = h.svc.AddExtension(ext)
+	c := llm.NewContext(llm.User("u"))
+	if ext.host.CancelInference(c) {
+		t.Fatal("cancelled an inference that is not running")
+	}
+	h.generate(t, c)
+	<-streaming
+	if ext.host.CancelInference(llm.NewContext()) {
+		t.Fatal("cancelled an inference for another context")
+	}
+	if !ext.host.CancelInference(c) {
+		t.Fatal("inference in progress was not cancelled")
+	}
+	fs := h.drain(t)
+	if got := texts(fs); len(got) != 1 || got[0] != "partial+x" {
+		t.Fatalf("texts = %q", got)
+	}
+	if indexOf(fs, is[*frames.LLMFullResponseEndFrame]) < 0 {
+		t.Fatalf("response not closed: %v", names(fs))
 	}
 }

@@ -9,6 +9,8 @@ const (
 	selfUserIdle
 	selfSummary
 	selfDTMFTimeout
+	selfTurnInterrupted
+	selfUserWaiting
 )
 
 type selfFrame struct {

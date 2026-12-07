@@ -31,37 +31,14 @@ func resultDelivery(result llm.FunctionResult, opts llm.FunctionOptions) (llm.Re
 	return delivery, result.RunLLM
 }
 
-func (s *Service) resolve(name string) (registration, bool) {
-	s.mu.RLock()
-	reg, ok := s.functions[name]
-	s.mu.RUnlock()
-	if ok {
-		return reg, true
-	}
-	if target, ok := s.cancelTarget(name); ok {
-		return registration{
-			handler: s.cancelToolHandler(target),
-			options: llm.FunctionOptions{CancelOnInterruption: true},
-		}, true
-	}
-	return s.lookup(name)
+type asyncTools struct {
+	s *Service
 }
 
-func (s *Service) cancelTarget(name string) (string, bool) {
-	target, ok := strings.CutPrefix(name, llm.CancelToolPrefix)
-	if !ok || target == "" {
-		return "", false
-	}
-	s.mu.RLock()
-	defer s.mu.RUnlock()
-	if _, taken := s.functions[name]; taken {
-		return "", false
-	}
-	reg, ok := s.functions[target]
-	return target, ok && cancellableByLLM(reg.options)
-}
+func (a *asyncTools) Order() int { return 1 }
 
-func (s *Service) withCancelTools(snapshot llm.Snapshot) llm.Snapshot {
+func (a *asyncTools) BuiltinTools(registered map[string]llm.FunctionOptions) []BuiltinTool {
+	s := a.s
 	s.callsMu.Lock()
 	var running []string
 	for _, rc := range s.calls {
@@ -70,25 +47,23 @@ func (s *Service) withCancelTools(snapshot llm.Snapshot) llm.Snapshot {
 		}
 	}
 	s.callsMu.Unlock()
-	if len(running) == 0 {
-		return snapshot
-	}
 	slices.Sort(running)
 
-	functions := slices.Clone(snapshot.Tools.Functions)
+	var tools []BuiltinTool
 	for _, name := range running {
-		cancelName := llm.CancelToolName(name)
-		if _, ok := s.cancelTarget(cancelName); !ok {
+		if opts, ok := registered[name]; !ok || !cancellableByLLM(opts) {
 			continue
 		}
-		if slices.ContainsFunc(functions, func(f llm.FunctionSchema) bool { return f.Name == cancelName }) {
-			logger.Warn("[%s] %s is cancellable but %s is already a tool of its own; the model cannot stop it", s.Name(), name, cancelName)
+		if _, taken := registered[llm.CancelToolName(name)]; taken {
 			continue
 		}
-		functions = append(functions, llm.CancelToolSchema(name))
+		tools = append(tools, BuiltinTool{
+			Schema:  llm.CancelToolSchema(name),
+			Handler: s.cancelToolHandler(name),
+			Options: llm.FunctionOptions{CancelOnInterruption: true},
+		})
 	}
-	snapshot.Tools.Functions = functions
-	return snapshot
+	return tools
 }
 
 func (s *Service) checkOptions(name string, opts llm.FunctionOptions) {

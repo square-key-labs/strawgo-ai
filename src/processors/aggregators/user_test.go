@@ -191,6 +191,27 @@ func TestUserAggregator_IdleTimeout(t *testing.T) {
 	}
 }
 
+func TestUserAggregator_WaitingTimeout(t *testing.T) {
+	c := llm.NewContext()
+	waited := make(chan time.Duration, 1)
+	u, down, up := startUserAggregator(t, c, UserAggregatorParams{
+		UserIdleTimeout:    time.Hour,
+		UserWaitingTimeout: 30 * time.Millisecond,
+		OnUserWaiting:      func(quietFor time.Duration) { waited <- quietFor },
+	}, true)
+
+	_ = u.QueueFrame(frames.NewBackgroundWorkStartedFrame("job"), frames.Upstream)
+	_ = u.QueueFrame(frames.NewBotStoppedSpeakingFrame(), frames.Upstream)
+	down.waitFor(t, "UserWaitingFrame", time.Second)
+	up.waitFor(t, "UserWaitingFrame", time.Second)
+	if quietFor := <-waited; quietFor < 30*time.Millisecond {
+		t.Fatalf("quiet for %v", quietFor)
+	}
+	if countNamed(down.get(), "UserIdleTimeoutFrame") != 0 {
+		t.Fatal("idle fired while background work runs")
+	}
+}
+
 func TestUserAggregator_MutedSpeakingStateReachesAssistant(t *testing.T) {
 	c := llm.NewContext(llm.User("what's the weather"))
 	strategies := turns.UserTurnStrategies{

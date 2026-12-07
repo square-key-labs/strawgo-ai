@@ -417,6 +417,10 @@ How the timer behaves:
 
 This is different from `PipelineTaskConfig.IdleTimeout`, which cancels the whole task when no activity at all happens.
 
+### The user waiting on background work
+
+While background work runs on the caller's behalf, such as a function call that survives interruptions or an [LLM backend](llm-with-backend.md) delegation, the silence is not the caller's: they are waiting. The idle timer does not run then. Set `UserWaitingTimeout` and `OnUserWaiting` for that silence instead; the aggregator also broadcasts a `UserWaitingFrame`. To have the LLM decide what to say, attach [wait reassurance](../reference/turns.md#wait-reassurance) to the LLM service instead; it sets the timeout itself.
+
 ## DTMF input
 
 **DTMF** tones are the beeps a phone keypad sends. Telephony serializers turn them into `InputDTMFFrame`s; see [Telephony providers](telephony-providers.md). The DTMF aggregator collects digits into text the LLM can read.

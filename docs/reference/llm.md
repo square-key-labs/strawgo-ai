@@ -357,6 +357,8 @@ func WithFunctionCallTimeout(d time.Duration) Option
 | `BuiltinTools` | `func (s *Service) BuiltinTools() []llm.FunctionSchema` | The built-in tools. |
 | `AddRequestObserver` | `func (s *Service) AddRequestObserver(fn func(llm.Snapshot))` | Call `fn` with the snapshot of every pipeline request, built-in tools included, as it is sent. `fn` runs on the generation path, so keep it quick. `RunInference` does not call it. |
 | `AppendSystemInstruction` | `func (s *Service) AppendSystemInstruction(text string)` | Append `text` to the system instruction of every pipeline request, after `Settings().SystemInstruction` and a blank line. The settings stay unchanged, so an `LLMUpdateSettingsFrame` that replaces the instruction keeps the appended text. `RunInference` does not use it. |
+| `AddExtension` | `func (s *Service) AddExtension(ext Extension) error` | Attach an [extension](#extensions). Returns `ErrExtensionAttached` when another service holds it, and an error when this service already does. |
+| `Extensions` | `func (s *Service) Extensions() []Extension` | The attached extensions, closest to the service first. |
 | `RunInference` | `func (s *Service) RunInference(ctx context.Context, snapshot llm.Snapshot, delta llm.Settings) (string, error)` | One out-of-band request with `Settings().Merge(delta)`. Returns the concatenated text. Pushes no frames and runs no functions. |
 
 Frames it handles:
@@ -367,6 +369,8 @@ Frames it handles:
 | `LLMUpdateSettingsFrame` | If `Service` is nil or names this service, merge `Delta` and consume the frame; otherwise forward it. |
 | `InterruptionFrame` | Cancel running calls registered with `CancelOnInterruption`. The running stream is cancelled by the processor engine. |
 | `CancelFrame` | Cancel every running call. |
+
+`AddBuiltinTool`, `AppendSystemInstruction` and `AddRequestObserver` are kept for existing callers: they fill one extension of order 0 that the service attaches on first use.
 
 On a stream error the service pushes a non-fatal `ErrorFrame` ("generation failed", or "response refused" for a refusal). A cancelled context is not an error. `Stop` cancels running calls and waits up to 2 s for them.
 
@@ -422,7 +426,7 @@ Cancel tool helpers: `CancelToolPrefix` (`"cancel_"`), `CancelToolName(name)` an
 
 How a call runs:
 
-1. After the stream ends, the service broadcasts `FunctionCallsStartedFrame`, then one `FunctionCallInProgressFrame` per call.
+1. After the stream ends, the service broadcasts `FunctionCallsStartedFrame`, then one `FunctionCallInProgressFrame` per call. A call that is not cancelled on interruption is background work: `BackgroundWorkStartedFrame` follows its in-progress frame and `BackgroundWorkFinishedFrame` follows its result or cancel frame, both keyed by the tool call ID.
 2. Each handler runs in its own goroutine (or in order with `WithSequentialFunctionCalls`), with a `ctx` derived from the processor's lifetime, not from the interruption context.
 3. On return the service broadcasts `FunctionCallResultFrame`. If the handler returned an error, the frame's `Error` is set and a nil `Value` becomes `{"error": "<message>"}`.
 4. If the handler's `ctx` was cancelled (interruption, `CancelFrame`, `Stop`), it broadcasts `FunctionCallCancelFrame` instead; the context then records `llm.ToolResultInterrupted`. If the model cancelled the call through its cancel tool, the frame's `Result` is `llm.ToolResultCancelled` and the context records that.
@@ -431,6 +435,51 @@ How a call runs:
 7. A timeout, an unregistered name, invalid JSON arguments or a panic all produce a result frame with `Error` set.
 
 The assistant aggregator writes results into the context and re-runs the LLM. See the [function calling guide](../guides/function-calling.md).
+
+### Extensions
+
+An extension is a feature attached to one `Service`. It implements `Extension` and any of the optional interfaces below.
+
+```text
+type Extension interface{ Order() int }
+
+type InstructionExtension interface{ Extension; SystemInstruction() string }
+type ToolExtension interface{ Extension; BuiltinTools(registered map[string]llm.FunctionOptions) []BuiltinTool }
+type FrameWatcher interface{ Extension; ProcessFrame(frame frames.Frame, direction frames.FrameDirection) }
+type PushFilter interface{ Extension; FilterPushFrame(frame frames.Frame, direction frames.FrameDirection) []frames.Frame }
+type CallFilter interface{ Extension; FilterFunctionCalls(calls []llm.ToolCall) []llm.ToolCall }
+type RequestObserver interface{ Extension; ObserveRequest(snapshot llm.Snapshot) }
+type Attacher interface{ Extension; Attach(host Host) }
+
+type BuiltinTool struct {
+	Schema  llm.FunctionSchema
+	Handler llm.FunctionHandler
+	Options llm.FunctionOptions
+}
+
+type Host interface {
+	Push(frame frames.Frame, direction frames.FrameDirection)
+	RunCalls(c *llm.Context, calls []llm.ToolCall)
+	Queue(frame frames.Frame, direction frames.FrameDirection)
+	CancelInference(c *llm.Context) bool
+}
+```
+
+Extensions wrap the service in layers. A lower `Order` sits closer to the service; among equal orders, the one attached first is closer.
+
+| Interface | When the service calls it |
+| --- | --- |
+| `InstructionExtension` | Each request. Instructions follow `Settings().SystemInstruction`, closest extension first, separated by blank lines. |
+| `ToolExtension` | Each request, closest first. `registered` holds the registered functions and the tools of closer extensions. A tool with a `Handler` can be called like a registered function; one without only advertises its schema. A context tool of the same name wins. |
+| `FrameWatcher` | Every incoming frame, outermost first, before the service handles it. |
+| `PushFilter` | Every frame the service pushes, closest first. It returns the frames to push in the same direction: the frame, nothing, or more. It runs while the service holds its output lock, so it must never push itself. |
+| `CallFilter` | The function calls about to run, closest first. A dropped call is never run or announced. |
+| `RequestObserver` | Each request snapshot, after tools and instructions are added. |
+| `Attacher` | Once, at `AddExtension`. `Host.Push` sends a frame through the extensions outside this one; `RunCalls` runs calls through their `CallFilter`s; `Queue` hands a frame to the service as if it came from the pipeline; `CancelInference` stops the inference for `c` if it is the one running, and reports whether it did. |
+
+An extension must be comparable (attach a pointer) and belongs to one service until that service stops. Speculative responses are held by the service and reach `PushFilter`s only when confirmed.
+
+Every service has one built-in extension, of order 1: while a `CancellableByLLM` call runs it adds `cancel_<name>` to the request's tools. Other extensions: `llmwithbackend` (the pairing instruction and the `delegate` tool), [`turns/user_stop/llm_turn_completion`](turns.md#llm-turn-completion) and [`turns/waitreassurance`](turns.md#wait-reassurance).
 
 ```go
 func registerWeather(svc *llmservice.Service) {
