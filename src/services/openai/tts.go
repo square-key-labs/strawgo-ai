@@ -3,15 +3,12 @@ package openai
 import (
 	"bytes"
 	"context"
-	"encoding/binary"
 	"encoding/json"
-	"errors"
 	"fmt"
 	"io"
 	"net/http"
 	"strings"
 
-	"github.com/square-key-labs/strawgo-ai/src/audio/resample"
 	"github.com/square-key-labs/strawgo-ai/src/frames"
 	"github.com/square-key-labs/strawgo-ai/src/services/tts"
 )
@@ -109,56 +106,5 @@ func (s *TTSService) Synthesize(ctx context.Context, req tts.Request) (io.ReadCl
 		resp.Body.Close()
 		return nil, fmt.Errorf("openai TTS HTTP %d: %s", resp.StatusCode, strings.TrimSpace(string(msg)))
 	}
-	return tts.NewReadCloser(newTTSResampler(resp.Body, TTSNativeSampleRate, req.SampleRate), resp.Body), nil
-}
-
-type ttsResampler struct {
-	src   io.Reader
-	rs    *resample.Resampler
-	in    []byte
-	carry int
-	out   []byte
-	tail  []int16
-	off   int
-	err   error
-}
-
-func newTTSResampler(src io.Reader, inRate, outRate int) io.Reader {
-	if inRate <= 0 || outRate <= 0 || inRate == outRate {
-		return src
-	}
-	rs, err := resample.New(inRate, outRate)
-	if err != nil {
-		return src
-	}
-	return &ttsResampler{src: src, rs: rs, in: make([]byte, 8192)}
-}
-
-func (r *ttsResampler) Read(p []byte) (int, error) {
-	for r.off == len(r.out) {
-		if r.err != nil {
-			return 0, r.err
-		}
-		r.out, r.off = r.out[:0], 0
-		n, err := r.src.Read(r.in[r.carry:])
-		n += r.carry
-		even := n &^ 1
-		r.out = r.rs.ProcessBytes(r.out, r.in[:even])
-		r.carry = n - even
-		if r.carry == 1 {
-			r.in[0] = r.in[even]
-		}
-		if err != nil {
-			r.err = err
-			if errors.Is(err, io.EOF) {
-				r.tail = r.rs.Flush(r.tail[:0])
-				for _, v := range r.tail {
-					r.out = binary.LittleEndian.AppendUint16(r.out, uint16(v))
-				}
-			}
-		}
-	}
-	n := copy(p, r.out[r.off:])
-	r.off += n
-	return n, nil
+	return tts.NewReadCloser(tts.ResampleReader(resp.Body, TTSNativeSampleRate, req.SampleRate), resp.Body), nil
 }

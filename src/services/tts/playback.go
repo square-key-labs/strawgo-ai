@@ -19,6 +19,7 @@ type audioContext struct {
 	done      bool
 	gotAudio  bool
 	reopened  bool
+	requests  int
 	lastItem  time.Time
 	ttfbStart time.Time
 	ttfa      ttfaScan
@@ -185,6 +186,24 @@ func (p *playback) markFlushed(id string) {
 	p.signal()
 }
 
+func (p *playback) beginRequest(id string) {
+	p.mu.Lock()
+	if c := p.live[id]; c != nil {
+		c.requests++
+	}
+	p.mu.Unlock()
+}
+
+func (p *playback) endRequest(id string) {
+	p.mu.Lock()
+	if c := p.live[id]; c != nil && c.requests > 0 {
+		c.requests--
+		c.lastItem = time.Now()
+	}
+	p.mu.Unlock()
+	p.signal()
+}
+
 func (p *playback) markDone(id string) {
 	p.mu.Lock()
 	if c := p.live[id]; c != nil {
@@ -302,7 +321,7 @@ func (p *playback) next(now time.Time) (frames.Frame, bool, time.Duration) {
 			}
 			return f, false, 0
 		}
-		timed := c.flushed || c.gotAudio
+		timed := (c.flushed || c.gotAudio) && c.requests == 0
 		idle := now.Sub(c.lastItem)
 		if c.done || (timed && idle >= p.stopTimeout) {
 			p.popLocked()

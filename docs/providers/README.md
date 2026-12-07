@@ -100,6 +100,7 @@ All TTS services embed `*tts.Base`. See [TTS providers](tts.md).
 | Cartesia (HTTP) | `src/services/cartesia` | `NewHTTPTTSService` | HTTP | generation config | untested |
 | Deepgram Aura | `src/services/deepgram` | `NewTTSService` | websocket | mulaw/alaw output | mock-tested |
 | Deepgram Aura (HTTP) | `src/services/deepgram` | `NewHTTPTTSService` | HTTP | speed | untested |
+| Deepgram Flux (HTTP) | `src/services/deepgram` | `NewFluxHTTPTTSService` | HTTP (`/v2/speak`) | expressivity, volume normalization, tags | mock-tested |
 | ElevenLabs | `src/services/elevenlabs` | `NewTTSService` | websocket (`UseStreaming`) or HTTP | word timestamps in websocket mode, token streaming | mock-tested |
 | ElevenLabs (HTTP with timestamps) | `src/services/elevenlabs` | `NewHTTPTTSService` | HTTP streaming | word timestamps | untested |
 | Fish Audio | `src/services/fish` | `NewTTSService` | websocket (MessagePack) | reference voices, latency mode | untested |
@@ -110,15 +111,19 @@ All TTS services embed `*tts.Base`. See [TTS providers](tts.md).
 | MiniMax | `src/services/minimax` | `NewTTSService` | HTTP | group ID, extra params | untested |
 | Neuphonic | `src/services/neuphonic` | `NewTTSService` | websocket | token streaming | untested |
 | Neuphonic (HTTP) | `src/services/neuphonic` | `NewHTTPTTSService` | HTTP | speed, temperature | untested |
-| OpenAI | `src/services/openai` | `NewTTSService` | HTTP | voice instructions, resampling from 24 kHz | untested |
+| OpenAI Realtime | `src/services/openai` | `NewRealtimeTTSService` | websocket | voice instructions, sentences in parallel played in order, resampling from 24 kHz | mock-tested |
+| OpenAI Speech API (deprecated, shuts down 2027-01-06) | `src/services/openai` | `NewTTSService` | HTTP | voice instructions, resampling from 24 kHz | untested |
 | Piper (self-hosted) | `src/services/piper` | `NewTTSService` | HTTP | no API key | untested |
+| Plivo | `src/services/plivo` | `NewTTSService` | websocket | word timestamps, token streaming, one context per turn | mock-tested |
+| Plivo (HTTP) | `src/services/plivo` | `NewHTTPTTSService` | HTTP | one Batch API request per sentence | mock-tested |
 | Resemble | `src/services/resemble` | `NewTTSService` | websocket | word timestamps | untested |
 | Rime | `src/services/rime` | `NewTTSService` | websocket | word timestamps, token streaming | untested |
 | Rime (HTTP) | `src/services/rime` | `NewHTTPTTSService` | HTTP | speed, extra params | untested |
 | Sarvam | `src/services/sarvam` | `NewTTSService` | websocket | Indian languages, token streaming | untested |
-| Sarvam (HTTP) | `src/services/sarvam` | `NewHTTPTTSService` | HTTP | pace | untested |
+| Sarvam (HTTP) | `src/services/sarvam` | `NewHTTPTTSService` | HTTP | pace, pitch, loudness, temperature, pronunciation dictionary | untested |
 | Speechify | `src/services/speechify` | `NewTTSService` | HTTP streaming | word timestamps | untested |
 | XTTS (self-hosted) | `src/services/xtts` | `NewTTSService` | HTTP | no API key | untested |
+| Zoom AI | `src/services/zoom` | `NewHTTPTTSService` | HTTP streaming | resampling from 44.1 kHz, long text split | mock-tested |
 
 ## Speech-to-speech
 
