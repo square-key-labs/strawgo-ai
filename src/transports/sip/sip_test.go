@@ -1,0 +1,840 @@
+package sip
+
+import (
+	"context"
+	"crypto/ecdsa"
+	"crypto/elliptic"
+	"crypto/rand"
+	"crypto/tls"
+	"crypto/x509"
+	"crypto/x509/pkix"
+	"encoding/pem"
+	"errors"
+	"math/big"
+	"net"
+	"os"
+	"path/filepath"
+	"slices"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+
+	"github.com/emiago/sipgo"
+	"github.com/emiago/sipgo/sip"
+	"github.com/pion/rtp"
+	"github.com/square-key-labs/strawgo-ai/src/audio/g711"
+	"github.com/square-key-labs/strawgo-ai/src/frames"
+	"github.com/square-key-labs/strawgo-ai/src/pipeline"
+	"github.com/square-key-labs/strawgo-ai/src/processors"
+)
+
+type tap struct {
+	p      *processors.BaseProcessor
+	mu     sync.Mutex
+	frames []frames.Frame
+}
+
+func (h *tap) HandleFrame(ctx context.Context, f frames.Frame, dir frames.FrameDirection) error {
+	h.mu.Lock()
+	h.frames = append(h.frames, f)
+	h.mu.Unlock()
+	return h.p.PushFrame(f, dir)
+}
+
+func (h *tap) snapshot() []frames.Frame {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	return append([]frames.Frame(nil), h.frames...)
+}
+
+func (h *tap) waitFor(t *testing.T, what string, cond func([]frames.Frame) bool) []frames.Frame {
+	t.Helper()
+	deadline := time.Now().Add(5 * time.Second)
+	for {
+		fs := h.snapshot()
+		if cond(fs) {
+			return fs
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("timed out waiting for %s", what)
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+}
+
+func count[T frames.Frame](fs []frames.Frame) int {
+	n := 0
+	for _, f := range fs {
+		if _, ok := f.(T); ok {
+			n++
+		}
+	}
+	return n
+}
+
+type botCall struct {
+	call *Call
+	tap  *tap
+	task *pipeline.PipelineTask
+	done chan struct{}
+	err  error
+}
+
+func runPipeline(c *Call) *botCall {
+	tp := &tap{}
+	tp.p = processors.NewBaseProcessor("tap", tp)
+	task := pipeline.NewPipelineTask(pipeline.NewPipeline([]processors.FrameProcessor{c.Input(), tp.p, c.Output()}))
+	b := &botCall{call: c, tap: tp, task: task, done: make(chan struct{})}
+	go func() {
+		b.err = task.Run(context.Background())
+		close(b.done)
+	}()
+	return b
+}
+
+func (b *botCall) wait() error {
+	<-b.done
+	return b.err
+}
+
+func (b *botCall) waitDone(t *testing.T) {
+	t.Helper()
+	select {
+	case <-b.done:
+	case <-time.After(5 * time.Second):
+		t.Fatal("pipeline did not finish")
+	}
+}
+
+func startBot(t *testing.T, cfg Config) (*Endpoint, chan *botCall) {
+	t.Helper()
+	calls := make(chan *botCall, 4)
+	cfg.Host = "127.0.0.1"
+	cfg.Logger = quietLog
+	if cfg.Params.HangupTimeout == 0 {
+		cfg.Params.HangupTimeout = 500 * time.Millisecond
+	}
+	if cfg.Params.AudioInSampleRate == 0 {
+		cfg.Params.AudioInSampleRate = 16000
+	}
+	if cfg.Handler == nil {
+		cfg.Handler = func(ctx context.Context, c *Call) error {
+			b := runPipeline(c)
+			calls <- b
+			return b.wait()
+		}
+	}
+	ep, err := NewEndpoint(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := ep.Start(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = ep.Close() })
+	return ep, calls
+}
+
+func nextCall(t *testing.T, calls chan *botCall) *botCall {
+	t.Helper()
+	select {
+	case b := <-calls:
+		b.tap.waitFor(t, "ClientConnectedFrame", func(fs []frames.Frame) bool { return count[*frames.ClientConnectedFrame](fs) == 1 })
+		return b
+	case <-time.After(5 * time.Second):
+		t.Fatal("bot received no call")
+	}
+	return nil
+}
+
+func dialBot(t *testing.T, p *peer, ep *Endpoint, codecs []codec) *peerCall {
+	t.Helper()
+	pc, err := p.dial(t, "sip:bot@"+ep.Addr(), false, codecs)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return pc
+}
+
+func loudPackets(pkts []rtp.Packet, pt uint8) int {
+	n := 0
+	for _, p := range pkts {
+		if p.PayloadType == pt && rms(decodePayload(pt, p.Payload)) > 1000 {
+			n++
+		}
+	}
+	return n
+}
+
+func collect(c *peerCall, d time.Duration) []rtp.Packet {
+	var out []rtp.Packet
+	deadline := time.After(d)
+	for {
+		select {
+		case p := <-c.recv:
+			out = append(out, p)
+		case <-deadline:
+			return out
+		}
+	}
+}
+
+func drain(c *peerCall) {
+	for {
+		select {
+		case <-c.recv:
+		default:
+			return
+		}
+	}
+}
+
+func speak(t *testing.T, b *botCall, d time.Duration, rate int) {
+	t.Helper()
+	n := int(d.Seconds() * float64(rate))
+	if err := b.task.QueueFrame(frames.NewTTSAudioFrame(sine(n, 440, 8000, rate, 0), rate, 1)); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestInboundCallAudioBothWaysAndRemoteHangup(t *testing.T) {
+	ep, calls := startBot(t, Config{})
+	p := newUDPPeer(t)
+	pc := dialBot(t, p, ep, localCodecs)
+	b := nextCall(t, calls)
+	if b.call.Direction() != Inbound || b.call.MediaEncrypted() {
+		t.Fatalf("direction %v encrypted %v", b.call.Direction(), b.call.MediaEncrypted())
+	}
+	go pc.sendTone(15, 440)
+	fs := b.tap.waitFor(t, "inbound audio", func(fs []frames.Frame) bool { return count[*frames.AudioFrame](fs) >= 5 })
+	var loud bool
+	for _, f := range fs {
+		if a, ok := f.(*frames.AudioFrame); ok {
+			if a.SampleRate != 16000 {
+				t.Fatalf("audio at %d Hz, want 16000", a.SampleRate)
+			}
+			loud = loud || rms(a.Data) > 1000
+		}
+	}
+	if !loud {
+		t.Fatal("inbound audio decoded to silence")
+	}
+	drain(pc)
+	speak(t, b, 400*time.Millisecond, 24000)
+	if n := loudPackets(collect(pc, 700*time.Millisecond), 0); n < 10 {
+		t.Fatalf("peer heard %d loud PCMU packets, want >= 10", n)
+	}
+	b.tap.waitFor(t, "bot speaking frames", func(fs []frames.Frame) bool {
+		return count[*frames.BotStartedSpeakingFrame](fs) >= 1 && count[*frames.BotStoppedSpeakingFrame](fs) >= 0
+	})
+	pc.bye()
+	b.tap.waitFor(t, "ClientDisconnectedFrame", func(fs []frames.Frame) bool { return count[*frames.ClientDisconnectedFrame](fs) == 1 })
+	b.waitDone(t)
+	if r := b.call.CloseReason(); r != RemoteHangup {
+		t.Fatalf("close reason %q", r)
+	}
+}
+
+func TestOutboundCallPCMAAndHangupHeadersOnEndFrame(t *testing.T) {
+	ep, _ := startBot(t, Config{})
+	p := newUDPPeer(t)
+	p.set(func(o *peerOpts) { o.answerCodecs = []codec{{codecPCMA, 8}, {codecTelEvent, 101}} })
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	c, err := ep.Dial(ctx, "sip:peer@"+p.addr, DialOptions{Headers: map[string]string{"X-Campaign": "spring"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	inv := p.expect(sip.INVITE)
+	if h := inv.GetHeader("X-Campaign"); h == nil || h.Value() != "spring" {
+		t.Fatalf("INVITE header X-Campaign = %v", h)
+	}
+	pc := <-p.incoming
+	b := runPipeline(c)
+	b.tap.waitFor(t, "ClientConnectedFrame", func(fs []frames.Frame) bool { return count[*frames.ClientConnectedFrame](fs) == 1 })
+	go pc.sendTone(15, 440)
+	b.tap.waitFor(t, "loud A-law audio", func(fs []frames.Frame) bool {
+		for _, f := range fs {
+			if a, ok := f.(*frames.AudioFrame); ok && rms(a.Data) > 1000 {
+				return true
+			}
+		}
+		return false
+	})
+	drain(pc)
+	speak(t, b, 300*time.Millisecond, 8000)
+	if n := loudPackets(collect(pc, 600*time.Millisecond), 8); n < 8 {
+		t.Fatalf("peer heard %d loud PCMA packets", n)
+	}
+	if err := c.SetHangupHeaders(map[string]string{"X-RouteType": "queue", "X-RouteValue": "billing"}); err != nil {
+		t.Fatal(err)
+	}
+	if err := c.SetHangupHeaders(map[string]string{"Bad\r\nName": "x"}); !errors.Is(err, ErrBadHeader) {
+		t.Fatalf("bad header accepted: %v", err)
+	}
+	if err := b.task.QueueFrame(frames.NewEndFrame()); err != nil {
+		t.Fatal(err)
+	}
+	bye := p.expect(sip.BYE)
+	if h := bye.GetHeader("X-RouteType"); h == nil || h.Value() != "queue" {
+		t.Fatalf("BYE X-RouteType = %v", h)
+	}
+	if h := bye.GetHeader("X-RouteValue"); h == nil || h.Value() != "billing" {
+		t.Fatalf("BYE X-RouteValue = %v", h)
+	}
+	b.waitDone(t)
+	if r := c.CloseReason(); r != LocalHangup {
+		t.Fatalf("close reason %q", r)
+	}
+}
+
+func TestDTMFBothWays(t *testing.T) {
+	ep, calls := startBot(t, Config{})
+	p := newUDPPeer(t)
+	pc := dialBot(t, p, ep, localCodecs)
+	b := nextCall(t, calls)
+	pc.sendDigit(1)
+	pc.sendDigit(11)
+	pc.sendDigit(10)
+	fs := b.tap.waitFor(t, "three DTMF frames", func(fs []frames.Frame) bool { return count[*frames.InputDTMFFrame](fs) >= 3 })
+	var got []string
+	for _, f := range fs {
+		if d, ok := f.(*frames.InputDTMFFrame); ok {
+			got = append(got, string(d.Button))
+		}
+	}
+	if strings.Join(got, "") != "1#*" {
+		t.Fatalf("DTMF in = %v", got)
+	}
+	drain(pc)
+	urgent, _ := frames.NewOutputDTMFUrgentFrameFromString("4")
+	queued, _ := frames.NewOutputDTMFFrameFromString("2#")
+	if err := b.task.QueueFrames([]frames.Frame{urgent, queued}); err != nil {
+		t.Fatal(err)
+	}
+	var events []byte
+	seen := map[uint32]bool{}
+	ends := 0
+	for _, pkt := range collect(pc, 1200*time.Millisecond) {
+		if pkt.PayloadType != 101 || len(pkt.Payload) < 4 {
+			continue
+		}
+		if pkt.Payload[1]&0x80 != 0 {
+			ends++
+		}
+		if !seen[pkt.Timestamp] {
+			seen[pkt.Timestamp] = true
+			events = append(events, pkt.Payload[0])
+		}
+	}
+	slices.Sort(events)
+	if !slices.Equal(events, []byte{2, 4, 11}) {
+		t.Fatalf("DTMF out events = %v", events)
+	}
+	if ends != 3*dtmfEndRepeats {
+		t.Fatalf("end packets = %d", ends)
+	}
+}
+
+func TestManualAnswerAndReject(t *testing.T) {
+	t.Run("reject", func(t *testing.T) {
+		ep, _ := startBot(t, Config{ManualAnswer: true, Handler: func(ctx context.Context, c *Call) error {
+			if c.Header("X-Tenant") != "acme" {
+				t.Errorf("X-Tenant = %q", c.Header("X-Tenant"))
+			}
+			return c.Reject(503, "Overloaded", map[string]string{"Retry-After": "30"})
+		}})
+		p := newUDPPeer(t)
+		_, err := p.dial(t, "sip:bot@"+ep.Addr(), false, localCodecs, sip.NewHeader("X-Tenant", "acme"))
+		var res *sipgo.ErrDialogResponse
+		if !errors.As(err, &res) {
+			t.Fatalf("dial error %v", err)
+		}
+		if res.Res.StatusCode != 503 || res.Res.Reason != "Overloaded" {
+			t.Fatalf("got %d %q", res.Res.StatusCode, res.Res.Reason)
+		}
+		if h := res.Res.GetHeader("Retry-After"); h == nil || h.Value() != "30" {
+			t.Fatalf("Retry-After = %v", h)
+		}
+	})
+	t.Run("answer", func(t *testing.T) {
+		calls := make(chan *botCall, 1)
+		ep, _ := startBot(t, Config{ManualAnswer: true, Handler: func(ctx context.Context, c *Call) error {
+			if err := c.Reject(200, "", nil); !errors.Is(err, ErrBadStatus) {
+				t.Errorf("reject 200: %v", err)
+			}
+			if err := c.Answer(); err != nil {
+				return err
+			}
+			if err := c.Answer(); !errors.Is(err, ErrNotRinging) {
+				t.Errorf("second answer: %v", err)
+			}
+			b := runPipeline(c)
+			calls <- b
+			return b.wait()
+		}})
+		p := newUDPPeer(t)
+		pc := dialBot(t, p, ep, localCodecs)
+		b := nextCall(t, calls)
+		pc.bye()
+		b.waitDone(t)
+	})
+}
+
+func TestBlindTransferFrame(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		notify int
+		ok     bool
+	}{{"accepted", 200, true}, {"refused", 486, false}} {
+		t.Run(tc.name, func(t *testing.T) {
+			ep, calls := startBot(t, Config{})
+			p := newUDPPeer(t)
+			p.set(func(o *peerOpts) { o.referNotify = tc.notify })
+			dialBot(t, p, ep, localCodecs)
+			b := nextCall(t, calls)
+			if err := b.call.SetTransferHeaders(map[string]string{"User-to-User": "56a390f3d2b7310023a2;encoding=hex"}); err != nil {
+				t.Fatal(err)
+			}
+			result := make(chan error, 1)
+			f := frames.NewTransferCallFrame("sip:agent@pbx.example.com")
+			f.OnComplete = func(err error) { result <- err }
+			if err := b.task.QueueFrame(f); err != nil {
+				t.Fatal(err)
+			}
+			refer := p.expect(sip.REFER)
+			if h := refer.GetHeader("Refer-To"); h == nil || h.Value() != "<sip:agent@pbx.example.com>" {
+				t.Fatalf("Refer-To = %v", h)
+			}
+			if h := refer.GetHeader("User-to-User"); h == nil || h.Value() != "56a390f3d2b7310023a2;encoding=hex" {
+				t.Fatalf("User-to-User = %v", h)
+			}
+			var err error
+			select {
+			case err = <-result:
+			case <-time.After(5 * time.Second):
+				t.Fatal("transfer did not complete")
+			}
+			if (err == nil) != tc.ok {
+				t.Fatalf("transfer error %v", err)
+			}
+			b.tap.waitFor(t, "TransferCallResultFrame", func(fs []frames.Frame) bool {
+				return count[*frames.TransferCallResultFrame](fs) == 1
+			})
+			if !tc.ok {
+				if r := b.call.CloseReason(); r != "" {
+					t.Fatalf("call closed after refused transfer: %q", r)
+				}
+				return
+			}
+			p.expect(sip.BYE)
+			b.waitDone(t)
+			if r := b.call.CloseReason(); r != TransferredReason {
+				t.Fatalf("close reason %q", r)
+			}
+		})
+	}
+}
+
+func TestRTPTimeoutClosesCall(t *testing.T) {
+	ep, calls := startBot(t, Config{Params: Params{RTPTimeout: 300 * time.Millisecond}})
+	p := newUDPPeer(t)
+	dialBot(t, p, ep, localCodecs)
+	b := nextCall(t, calls)
+	p.expect(sip.BYE)
+	b.tap.waitFor(t, "ClientDisconnectedFrame", func(fs []frames.Frame) bool { return count[*frames.ClientDisconnectedFrame](fs) == 1 })
+	b.waitDone(t)
+	if r := b.call.CloseReason(); r != RTPTimeoutReason {
+		t.Fatalf("close reason %q", r)
+	}
+}
+
+func TestInterruptionStopsQueuedAudio(t *testing.T) {
+	ep, calls := startBot(t, Config{})
+	p := newUDPPeer(t)
+	pc := dialBot(t, p, ep, localCodecs)
+	b := nextCall(t, calls)
+	drain(pc)
+	speak(t, b, 3*time.Second, 8000)
+	if n := loudPackets(collect(pc, 300*time.Millisecond), 0); n < 5 {
+		t.Fatalf("bot not speaking: %d loud packets", n)
+	}
+	if err := b.task.QueueFrame(frames.NewInterruptionFrame()); err != nil {
+		t.Fatal(err)
+	}
+	at := time.Now()
+	var lateLoud, total int
+	deadline := time.After(500 * time.Millisecond)
+loop:
+	for {
+		select {
+		case pkt := <-pc.recv:
+			total++
+			if time.Since(at) > 80*time.Millisecond && rms(decodePayload(0, pkt.Payload)) > 1000 {
+				lateLoud++
+			}
+		case <-deadline:
+			break loop
+		}
+	}
+	if lateLoud != 0 {
+		t.Fatalf("%d loud packets after the interruption", lateLoud)
+	}
+	if total < 15 {
+		t.Fatalf("RTP stopped after interruption: %d packets", total)
+	}
+}
+
+func TestReInviteCodecChangeKeepsAudio(t *testing.T) {
+	ep, calls := startBot(t, Config{})
+	p := newUDPPeer(t)
+	pc := dialBot(t, p, ep, localCodecs)
+	b := nextCall(t, calls)
+	speak(t, b, 3*time.Second, 8000)
+	if n := loudPackets(collect(pc, 200*time.Millisecond), 0); n < 3 {
+		t.Fatalf("no PCMU before re-INVITE: %d", n)
+	}
+	pcma := []codec{{codecPCMA, 8}, {codecTelEvent, 101}}
+	req := sip.NewRequest(sip.INVITE, pc.target())
+	req.SetTransport("UDP")
+	req.AppendHeader(sip.NewHeader("Content-Type", "application/sdp"))
+	req.SetBody(buildSDP(net.IPv4(127, 0, 0, 1), pc.port(), 9, 2, pcma, nil))
+	res := pc.do(req)
+	if res.StatusCode != 200 {
+		t.Fatalf("re-INVITE answered %d", res.StatusCode)
+	}
+	ans, err := parseSDP(res.Body())
+	if err != nil || len(ans.codecs) == 0 || ans.codecs[0].name != codecPCMA {
+		t.Fatalf("re-INVITE answer %+v %v", ans.codecs, err)
+	}
+	if err := pc.dc.WriteRequest(sip.NewRequest(sip.ACK, pc.target())); err != nil {
+		t.Fatal(err)
+	}
+	pc.audio = codec{codecPCMA, 8}
+	pkts := collect(pc, 400*time.Millisecond)
+	if n := loudPackets(pkts, 8); n < 5 {
+		t.Fatalf("bot audio did not continue on PCMA: %d loud packets of %d", n, len(pkts))
+	}
+	before := count[*frames.AudioFrame](b.tap.snapshot())
+	go pc.sendTone(15, 440)
+	b.tap.waitFor(t, "loud audio after codec change", func(fs []frames.Frame) bool {
+		loud := 0
+		for _, f := range fs[min(before, len(fs)):] {
+			if a, ok := f.(*frames.AudioFrame); ok && rms(a.Data) > 1000 {
+				loud++
+			}
+		}
+		return loud >= 3
+	})
+}
+
+func TestSIPInfoEvent(t *testing.T) {
+	infos := make(chan Info, 1)
+	ep, calls := startBot(t, Config{Params: Params{OnSIPInfo: func(c *Call, info Info) { infos <- info }}})
+	p := newUDPPeer(t)
+	pc := dialBot(t, p, ep, localCodecs)
+	nextCall(t, calls)
+	req := sip.NewRequest(sip.INFO, pc.target())
+	req.SetTransport("UDP")
+	req.AppendHeader(sip.NewHeader("Content-Type", "application/json"))
+	req.SetBody([]byte(`{"queue":"billing"}`))
+	if res := pc.do(req); res.StatusCode != 200 {
+		t.Fatalf("INFO answered %d", res.StatusCode)
+	}
+	select {
+	case info := <-infos:
+		if info.ContentType != "application/json" || string(info.Body) != `{"queue":"billing"}` {
+			t.Fatalf("info %+v", info)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("no INFO event")
+	}
+}
+
+func TestSRTP(t *testing.T) {
+	t.Run("required and encrypted both ways with replay protection", func(t *testing.T) {
+		ep, calls := startBot(t, Config{MediaEncryption: MediaEncryptionSRTP, Params: Params{DisableJitterBuffer: true}})
+		p := newUDPPeer(t)
+		pc, err := p.dial(t, "sip:bot@"+ep.Addr(), true, localCodecs)
+		if err != nil {
+			t.Fatal(err)
+		}
+		b := nextCall(t, calls)
+		if !b.call.MediaEncrypted() {
+			t.Fatal("call not encrypted")
+		}
+		drain(pc)
+		speak(t, b, 300*time.Millisecond, 8000)
+		if n := loudPackets(collect(pc, 600*time.Millisecond), 0); n < 8 {
+			t.Fatalf("peer decrypted %d loud packets", n)
+		}
+		raw := pc.send(0, g711.PCM16ToUlaw(nil, sine(160, 440, 8000, 8000, 0)), 160, false)
+		b.tap.waitFor(t, "decrypted audio", func(fs []frames.Frame) bool { return count[*frames.AudioFrame](fs) == 1 })
+		_, _ = pc.conn.WriteToUDP(raw, pc.remote)
+		time.Sleep(200 * time.Millisecond)
+		if n := count[*frames.AudioFrame](b.tap.snapshot()); n != 1 {
+			t.Fatalf("replayed SRTP packet delivered: %d frames", n)
+		}
+	})
+	t.Run("plain offer refused when required", func(t *testing.T) {
+		ep, _ := startBot(t, Config{MediaEncryption: MediaEncryptionSRTP})
+		p := newUDPPeer(t)
+		_, err := p.dial(t, "sip:bot@"+ep.Addr(), false, localCodecs)
+		var res *sipgo.ErrDialogResponse
+		if !errors.As(err, &res) || res.Res.StatusCode != 488 {
+			t.Fatalf("dial error %v", err)
+		}
+	})
+	t.Run("offer accepted when not required", func(t *testing.T) {
+		ep, calls := startBot(t, Config{})
+		p := newUDPPeer(t)
+		if _, err := p.dial(t, "sip:bot@"+ep.Addr(), true, localCodecs); err != nil {
+			t.Fatal(err)
+		}
+		if b := nextCall(t, calls); !b.call.MediaEncrypted() {
+			t.Fatal("SRTP offer answered in the clear")
+		}
+	})
+	t.Run("outbound refused when far end answers plain", func(t *testing.T) {
+		ep, _ := startBot(t, Config{MediaEncryption: MediaEncryptionSRTP})
+		p := newUDPPeer(t)
+		p.set(func(o *peerOpts) { o.plainOnly = true })
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		if _, err := ep.Dial(ctx, "sip:peer@"+p.addr, DialOptions{}); !errors.Is(err, ErrSRTPRequired) {
+			t.Fatalf("dial error %v", err)
+		}
+		p.expect(sip.BYE)
+	})
+}
+
+func TestAttendedTransfer(t *testing.T) {
+	ep, calls := startBot(t, Config{})
+	caller := newUDPPeer(t)
+	agent := newUDPPeer(t)
+	dialBot(t, caller, ep, localCodecs)
+	b := nextCall(t, calls)
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	done := make(chan error, 1)
+	go func() {
+		done <- b.call.AttendedTransfer(ctx, "sip:agent@"+agent.addr, map[string]string{"X-Context": "vip"})
+	}()
+	inv := agent.expect(sip.INVITE)
+	if h := inv.GetHeader("X-Context"); h == nil || h.Value() != "vip" {
+		t.Fatalf("consult INVITE X-Context = %v", h)
+	}
+	refer := caller.expect(sip.REFER)
+	referTo := refer.GetHeader("Refer-To").Value()
+	consult := agent.call(inv)
+	callID := inv.CallID().Value()
+	fromTag, _ := inv.From().Params.Get("tag")
+	toTag, _ := consult.ds.InviteResponse.To().Params.Get("tag")
+	want := "Replaces=" + strings.NewReplacer("@", "%40", ";", "%3B", "=", "%3D").Replace(callID+";to-tag="+toTag+";from-tag="+fromTag)
+	if !strings.HasPrefix(referTo, "<sip:agent@"+agent.addr+"?") || !strings.Contains(referTo, want) {
+		t.Fatalf("Refer-To %q, want it to carry %q", referTo, want)
+	}
+	if err := <-done; err != nil {
+		t.Fatal(err)
+	}
+	caller.expect(sip.BYE)
+	agent.expect(sip.BYE)
+	b.waitDone(t)
+	if r := b.call.CloseReason(); r != TransferredReason {
+		t.Fatalf("close reason %q", r)
+	}
+}
+
+func selfSignedCA(t *testing.T) (tls.Certificate, string) {
+	t.Helper()
+	caKey, _ := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	caTmpl := &x509.Certificate{
+		SerialNumber: big.NewInt(1), Subject: pkix.Name{CommonName: "test CA"},
+		NotBefore: time.Now().Add(-time.Hour), NotAfter: time.Now().Add(time.Hour),
+		IsCA: true, BasicConstraintsValid: true, KeyUsage: x509.KeyUsageCertSign,
+	}
+	caDER, err := x509.CreateCertificate(rand.Reader, caTmpl, caTmpl, &caKey.PublicKey, caKey)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ca, _ := x509.ParseCertificate(caDER)
+	key, _ := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	leaf := &x509.Certificate{
+		SerialNumber: big.NewInt(2), Subject: pkix.Name{CommonName: "registrar"},
+		NotBefore: time.Now().Add(-time.Hour), NotAfter: time.Now().Add(time.Hour),
+		IPAddresses: []net.IP{net.IPv4(127, 0, 0, 1)}, ExtKeyUsage: []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth},
+		KeyUsage: x509.KeyUsageDigitalSignature,
+	}
+	der, err := x509.CreateCertificate(rand.Reader, leaf, ca, &key.PublicKey, caKey)
+	if err != nil {
+		t.Fatal(err)
+	}
+	path := filepath.Join(t.TempDir(), "ca.pem")
+	if err := os.WriteFile(path, pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: caDER}), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	return tls.Certificate{Certificate: [][]byte{der}, PrivateKey: key}, path
+}
+
+func newRegistrar(t *testing.T, network string, cert tls.Certificate) *peer {
+	t.Helper()
+	var listener any
+	var err error
+	switch network {
+	case "udp":
+		listener, err = net.ListenPacket("udp", "127.0.0.1:0")
+	case "tcp":
+		listener, err = net.Listen("tcp", "127.0.0.1:0")
+	case "tls":
+		listener, err = tls.Listen("tcp", "127.0.0.1:0", &tls.Config{Certificates: []tls.Certificate{cert}, MinVersion: tls.VersionTLS12})
+	}
+	if err != nil {
+		t.Fatal(err)
+	}
+	if c, ok := listener.(interface{ Close() error }); ok {
+		t.Cleanup(func() { _ = c.Close() })
+	}
+	p := newPeer(t, network, listener)
+	p.set(func(o *peerOpts) {
+		o.realm = "example.test"
+		o.users = map[string]string{"bot": "s3cret"}
+		o.challengeInv = true
+	})
+	return p
+}
+
+func TestRegistrationDigestAndCallsThroughRegistrar(t *testing.T) {
+	cert, caFile := selfSignedCA(t)
+	for _, network := range []string{"udp", "tcp", "tls"} {
+		t.Run(network, func(t *testing.T) {
+			reg := newRegistrar(t, network, cert)
+			calls := make(chan *botCall, 1)
+			ep, err := NewEndpoint(Config{
+				Transport: network, Host: "127.0.0.1", Logger: quietLog,
+				Registration: &Registration{Registrar: reg.addr, Domain: "example.test", Username: "bot", Password: "s3cret", Expiry: time.Minute},
+				TLS:          TLSConfig{CAFile: caFile},
+				Params:       Params{AudioInSampleRate: 16000},
+				Handler: func(ctx context.Context, c *Call) error {
+					b := runPipeline(c)
+					calls <- b
+					return b.wait()
+				},
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := ep.Start(context.Background()); err != nil {
+				t.Fatal(err)
+			}
+			if !ep.Registered() {
+				t.Fatal("not registered")
+			}
+			reg.expect(sip.REGISTER)
+			binding := reg.binding("bot")
+			if binding == "" || strings.Contains(binding, ":0;") {
+				t.Fatalf("binding %q", binding)
+			}
+
+			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+			defer cancel()
+			out, err := ep.Dial(ctx, "alice", DialOptions{})
+			if err != nil {
+				t.Fatal(err)
+			}
+			inv := reg.expect(sip.INVITE)
+			if inv.Recipient.User != "alice" || inv.Recipient.Host != "example.test" || inv.GetHeader("Authorization") == nil {
+				t.Fatalf("INVITE %s auth=%v", inv.Recipient.String(), inv.GetHeader("Authorization"))
+			}
+			<-reg.incoming
+			if err := out.Hangup(); err != nil {
+				t.Fatal(err)
+			}
+			reg.expect(sip.BYE)
+
+			reg.set(func(o *peerOpts) { o.challengeInv = false })
+			if _, err := reg.dial(t, binding, false, localCodecs); err != nil {
+				t.Fatalf("inbound call to the registered contact: %v", err)
+			}
+			nextCall(t, calls)
+
+			if err := ep.Close(); err != nil {
+				t.Fatal(err)
+			}
+			unreg := reg.expect(sip.REGISTER)
+			if h := unreg.GetHeader("Expires"); h == nil || h.Value() != "0" {
+				t.Fatalf("unregister Expires = %v", h)
+			}
+			if reg.binding("bot") != "" {
+				t.Fatal("binding left at the registrar")
+			}
+		})
+	}
+	t.Run("tls rejects an untrusted registrar", func(t *testing.T) {
+		reg := newRegistrar(t, "tls", cert)
+		ep, err := NewEndpoint(Config{
+			Transport: "tls", Host: "127.0.0.1", Logger: quietLog,
+			Registration: &Registration{Registrar: reg.addr, Username: "bot", Password: "s3cret"},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		if err := ep.Start(ctx); err == nil {
+			_ = ep.Close()
+			t.Fatal("registered over TLS with an untrusted certificate")
+		}
+	})
+	t.Run("wrong password fails", func(t *testing.T) {
+		reg := newRegistrar(t, "udp", cert)
+		ep, err := NewEndpoint(Config{Host: "127.0.0.1", Logger: quietLog,
+			Registration: &Registration{Registrar: reg.addr, Username: "bot", Password: "nope"}})
+		if err != nil {
+			t.Fatal(err)
+		}
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		if err := ep.Start(ctx); err == nil {
+			_ = ep.Close()
+			t.Fatal("registered with a wrong password")
+		}
+	})
+}
+
+func TestJitterBufferReordersAndHoldsMinimum(t *testing.T) {
+	jb := newJitterBuffer(40*time.Millisecond, 60*time.Millisecond)
+	t0 := time.Now()
+	pkt := func(seq uint16) rtpPacket { return rtpPacket{seq: seq, ts: uint32(seq) * 160, ssrc: 1} }
+	at := func(ms int) time.Time { return t0.Add(time.Duration(ms) * time.Millisecond) }
+	jb.push(pkt(1), t0)
+	if _, ok := jb.pop(at(39)); ok {
+		t.Fatal("released before the minimum delay")
+	}
+	if p, ok := jb.pop(at(40)); !ok || p.seq != 1 {
+		t.Fatalf("pop at 40ms = %v %v", p.seq, ok)
+	}
+	jb.push(pkt(3), at(41))
+	jb.push(pkt(2), at(42))
+	jb.push(pkt(2), at(43))
+	for _, want := range []struct {
+		ms  int
+		seq uint16
+	}{{60, 2}, {80, 3}} {
+		if p, ok := jb.pop(at(want.ms)); !ok || p.seq != want.seq {
+			t.Fatalf("pop at %dms = %v %v, want %d", want.ms, p.seq, ok, want.seq)
+		}
+	}
+	if _, ok := jb.pop(at(200)); ok {
+		t.Fatal("duplicate released")
+	}
+	jb.push(pkt(2), at(81))
+	if _, ok := jb.nextDue(); ok {
+		t.Fatal("late duplicate accepted")
+	}
+	jb.push(pkt(30), at(90))
+	due, _ := jb.nextDue()
+	if d := due.Sub(at(90)); d != 40*time.Millisecond {
+		t.Fatalf("packet beyond the maximum scheduled %v ahead, want the minimum", d)
+	}
+}
