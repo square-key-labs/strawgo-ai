@@ -18,7 +18,15 @@ type FlowConfig struct {
 	InitialNode     string                `json:"initial_node"`
 	Nodes           map[string]NodeConfig `json:"nodes"`
 	GlobalFunctions []FunctionConfig      `json:"global_functions,omitempty"`
+	Flows           map[string]Subflow    `json:"flows,omitempty"`
 }
+
+type Subflow struct {
+	InitialNode string                `json:"initial_node"`
+	Nodes       map[string]NodeConfig `json:"nodes"`
+}
+
+const Return = "return"
 
 type NodeConfig struct {
 	RoleMessage        string           `json:"role_message,omitempty"`
@@ -29,6 +37,9 @@ type NodeConfig struct {
 	ContextStrategy    string           `json:"context_strategy,omitempty"`
 	SummaryPrompt      string           `json:"summary_prompt,omitempty"`
 	RespondImmediately *bool            `json:"respond_immediately,omitempty"`
+	Metadata           map[string]any   `json:"metadata,omitempty"`
+	Flow               string           `json:"flow,omitempty"`
+	ReturnTo           string           `json:"return_to,omitempty"`
 }
 
 type MessageConfig struct {
@@ -46,6 +57,7 @@ type FunctionConfig struct {
 	TransitionTo         *Transition    `json:"transition_to,omitempty"`
 	CancelOnInterruption bool           `json:"cancel_on_interruption,omitempty"`
 	TimeoutSecs          float64        `json:"timeout_secs,omitempty"`
+	Metadata             map[string]any `json:"metadata,omitempty"`
 }
 
 type Transition struct {
@@ -235,6 +247,7 @@ type Flow struct {
 	config  *FlowConfig
 	initial *Node
 	nodes   map[string]*Node
+	entries map[string]string
 	globals []Function
 }
 
@@ -243,6 +256,9 @@ func (f *Flow) Config() *FlowConfig { return f.config }
 func (f *Flow) Initial() *Node { return f.initial }
 
 func (f *Flow) Node(name string) (*Node, bool) {
+	if entry, ok := f.entries[name]; ok {
+		name = entry
+	}
 	n, ok := f.nodes[name]
 	return n, ok
 }
@@ -263,6 +279,20 @@ func (b *builder) problem(node, function, format string, args ...any) {
 }
 
 func (c *FlowConfig) Build(reg Registry) (*Flow, error) {
+	flat, entries, parents, problems := c.flatten()
+	if len(problems) > 0 {
+		return nil, &ValidationError{Problems: problems}
+	}
+	f, err := flat.build(reg, parents)
+	if err != nil {
+		return nil, err
+	}
+	f.config = c
+	f.entries = entries
+	return f, nil
+}
+
+func (c *FlowConfig) build(reg Registry, parents map[string]string) (*Flow, error) {
 	b := &builder{cfg: c, reg: reg, nodes: make(map[string]*Node, len(c.Nodes))}
 	if len(c.Nodes) == 0 {
 		b.problem("", "", "flow has no nodes")
@@ -276,7 +306,7 @@ func (c *FlowConfig) Build(reg Registry) (*Flow, error) {
 	names := make([]string, 0, len(c.Nodes))
 	for name := range c.Nodes {
 		names = append(names, name)
-		b.nodes[name] = &Node{Name: name}
+		b.nodes[name] = &Node{Name: name, parent: parents[name]}
 	}
 	sort.Strings(names)
 
@@ -306,6 +336,13 @@ func (c *FlowConfig) Build(reg Registry) (*Flow, error) {
 func (b *builder) node(name string, nc NodeConfig, globalNames map[string]bool) {
 	n := b.nodes[name]
 	n.RoleMessage = nc.RoleMessage
+	n.Metadata = nc.Metadata
+	if nc.ReturnTo != "" {
+		b.problem(name, "", "return_to applies only to a node that runs a flow")
+	}
+	if nc.Flow != "" {
+		b.problem(name, "", "runs flow %q, but the config has no flows", nc.Flow)
+	}
 	n.WaitForUser = nc.RespondImmediately != nil && !*nc.RespondImmediately
 	for i, mc := range nc.TaskMessages {
 		switch llm.Role(mc.Role) {
@@ -364,6 +401,7 @@ func (b *builder) function(node string, fc FunctionConfig) (Function, bool) {
 		Required:             fc.Required,
 		CancelOnInterruption: fc.CancelOnInterruption,
 		Timeout:              time.Duration(fc.TimeoutSecs * float64(time.Second)),
+		Metadata:             fc.Metadata,
 	}
 	if fc.TimeoutSecs < 0 {
 		b.problem(node, fc.Name, "timeout_secs must not be negative")

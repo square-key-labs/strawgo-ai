@@ -237,6 +237,7 @@ func addInstruction(task *pipeline.PipelineTask) error {
 | `ExternalFunctionCallInProgressFrame` | system | n/a | `FunctionName string`, `ToolCallID string`, `Arguments map[string]any` | Your code | `processors/rtvi` |
 | `ExternalFunctionCallResultFrame` | system | n/a | `FunctionName string`, `ToolCallID string`, `Arguments map[string]any`, `Result any`, `IsFinal bool` | Your code | `processors/rtvi` |
 | `ExternalFunctionCallCancelFrame` | system | n/a | `FunctionName string`, `ToolCallID string` | Your code | `processors/rtvi` |
+| `FlowNodeEnteredFrame` | system | n/a | `Node string`, `PreviousNode string`, `Function string`, `NodeMetadata map[string]any`, `FunctionMetadata map[string]any`, `Parent string` | `flows` (each node entered) | `processors/rtvi` (`flow-node-entered`) |
 
 Helper types:
 
