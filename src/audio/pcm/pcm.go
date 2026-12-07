@@ -132,6 +132,22 @@ func ToMono(dst, src []byte, channels int) []byte {
 	return dst
 }
 
+func RepeatChannels(dst, src []byte, channels int) []byte {
+	n := len(src) / 2
+	if channels <= 1 {
+		return append(dst, src[:2*n]...)
+	}
+	l := len(dst)
+	dst = Grow(dst, 2*n*channels)
+	out := dst[l:]
+	for i := 0; i < n; i++ {
+		for c := 0; c < channels; c++ {
+			copy(out[2*(i*channels+c):], src[2*i:2*i+2])
+		}
+	}
+	return dst
+}
+
 func Scale(dst, src []byte, factor float64) []byte {
 	n := len(src) / 2
 	l := len(dst)
