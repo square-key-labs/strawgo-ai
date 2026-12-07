@@ -152,7 +152,12 @@ func (a *AssistantProcessor) HandleFrame(ctx context.Context, frame frames.Frame
 	if direction == frames.Downstream {
 		switch f := frame.(type) {
 		case *frames.TTSTextFrame:
-			if !a.useLLMText {
+			if a.useLLMText {
+				break
+			}
+			if f.TextType == frames.TextTypeToken {
+				a.appendToken(f.Text)
+			} else {
 				a.appendWord(f.Text)
 			}
 		case *frames.LLMTextFrame:

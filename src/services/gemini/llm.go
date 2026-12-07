@@ -9,9 +9,11 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"maps"
 	"net"
 	"net/http"
 	"net/url"
+	"regexp"
 	"strings"
 	"sync"
 	"time"
@@ -52,6 +54,8 @@ type LLMConfig struct {
 	SafetySettings []map[string]any
 	HTTPClient     *http.Client
 	Retry          RetryPolicy
+
+	UseProviderThinkingDefault bool
 }
 
 type ProviderConfig struct {
@@ -63,6 +67,39 @@ type ProviderConfig struct {
 	SafetySettings []map[string]any
 	HTTPClient     *http.Client
 	Retry          RetryPolicy
+
+	UseProviderThinkingDefault bool
+}
+
+var thinkingDefaults = map[string]map[string]any{
+	"gemini-2.5-flash":                   {"thinkingBudget": 0},
+	"gemini-2.5-flash-lite":              {"thinkingBudget": 0},
+	"gemini-2.5-pro":                     {"thinkingBudget": 128},
+	"gemini-3-flash-preview":             {"thinkingLevel": "minimal"},
+	"gemini-3.1-flash-lite":              {"thinkingLevel": "minimal"},
+	"gemini-3.1-pro-preview":             {"thinkingLevel": "low"},
+	"gemini-3.1-pro-preview-customtools": {"thinkingLevel": "low"},
+	"gemini-3.5-flash":                   {"thinkingLevel": "minimal"},
+	"gemini-3.5-flash-lite":              {"thinkingLevel": "minimal"},
+	"gemini-3.6-flash":                   {"thinkingLevel": "minimal"},
+	"gemini-3.7-flash":                   {"thinkingLevel": "low"},
+	"gemini-3.8-flash":                   {"thinkingLevel": "low"},
+	"gemini-4-argon":                     {"thinkingLevel": "low"},
+	"gemini-4-carbon":                    {"thinkingLevel": "low"},
+	"gemini-4-hydrogen":                  {"thinkingLevel": "low"},
+	"gemini-4-neon":                      {"thinkingLevel": "low"},
+	"gemma-4-26b-a4b-it":                 {"thinkingLevel": "minimal"},
+	"gemma-4-31b-it":                     {"thinkingLevel": "minimal"},
+}
+
+var modelVersionSuffix = regexp.MustCompile(`-\d{3}$`)
+
+func thinkingDefault(model string) map[string]any {
+	name := strings.ToLower(model)
+	if i := strings.LastIndex(name, "/"); i >= 0 {
+		name = name[i+1:]
+	}
+	return thinkingDefaults[modelVersionSuffix.ReplaceAllString(name, "")]
 }
 
 type Provider struct {
@@ -107,6 +144,8 @@ func NewLLMService(config LLMConfig, opts ...llmservice.Option) *llmservice.Serv
 		SafetySettings: config.SafetySettings,
 		HTTPClient:     config.HTTPClient,
 		Retry:          config.Retry,
+
+		UseProviderThinkingDefault: config.UseProviderThinkingDefault,
 	})
 	return llmservice.New(p, append([]llmservice.Option{llmservice.WithName("Gemini"), llmservice.WithSettings(SettingsFrom(model, config.SystemPrompt, config.Temperature, config.MaxTokens))}, opts...)...)
 }
@@ -499,6 +538,8 @@ func (p *Provider) BuildRequest(snapshot llm.Snapshot, settings llm.Settings) ma
 			tc["includeThoughts"] = true
 		}
 		gen["thinkingConfig"] = tc
+	} else if def := thinkingDefault(settings.Model); def != nil && !p.cfg.UseProviderThinkingDefault {
+		gen["thinkingConfig"] = maps.Clone(def)
 	}
 	if f := settings.ResponseFormat; f.Structured() {
 		gen["responseMimeType"] = "application/json"

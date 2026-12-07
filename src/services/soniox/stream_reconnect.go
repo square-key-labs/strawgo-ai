@@ -33,6 +33,7 @@ type streamReconnect struct {
 	pingEvery  time.Duration
 	timeout    time.Duration
 	retryDelay time.Duration
+	tickEvery  time.Duration
 
 	mu             sync.Mutex
 	url            string
@@ -58,6 +59,7 @@ func newStreamReconnect() *streamReconnect {
 		pingEvery:  reconnectPingEvery,
 		timeout:    reconnectTimeout,
 		retryDelay: reconnectRetryDelay,
+		tickEvery:  reconnectTick,
 		offline:    true,
 	}
 }

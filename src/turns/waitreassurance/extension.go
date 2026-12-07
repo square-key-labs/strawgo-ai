@@ -133,11 +133,14 @@ func (e *Extension) readLocked(f *frames.LLMTextFrame) []frames.Frame {
 	case strings.HasPrefix(text, mark):
 		logger.Debug("[waitreassurance] the model chose to say nothing")
 		e.decided, e.silent = true, true
-		raw := e.opening
+		down := frames.NewLLMMarkerResponseFrame(e.opening, mark, markerKind, []string{mark})
+		up := frames.NewLLMMarkerResponseFrame(e.opening, mark, markerKind, []string{mark})
+		down.SetBroadcastSiblingID(strconv.FormatUint(up.ID(), 10))
+		up.SetBroadcastSiblingID(strconv.FormatUint(down.ID(), 10))
 		if host := e.host; host != nil {
-			go host.Push(frames.NewLLMMarkerResponseFrame(raw, mark, markerKind, []string{mark}), frames.Upstream)
+			go host.Push(up, frames.Upstream)
 		}
-		return []frames.Frame{frames.NewLLMMarkerResponseFrame(raw, mark, markerKind, []string{mark})}
+		return []frames.Frame{down}
 	case strings.HasPrefix(mark, text):
 		return nil
 	}

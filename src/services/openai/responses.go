@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"regexp"
 	"strings"
 
 	"github.com/square-key-labs/strawgo-ai/src/llm"
@@ -25,7 +26,39 @@ type ResponsesProvider struct {
 	headers  http.Header
 	client   *http.Client
 	retry    openaicompat.RetryPolicy
+
+	providerThinking bool
 }
+
+var reasoningDefaults = map[string]string{
+	"gpt-5":         "minimal",
+	"gpt-5-mini":    "minimal",
+	"gpt-5-nano":    "minimal",
+	"gpt-5-pro":     "high",
+	"gpt-5.1":       "none",
+	"gpt-5.2":       "none",
+	"gpt-5.2-pro":   "medium",
+	"gpt-5.4":       "none",
+	"gpt-5.4-mini":  "none",
+	"gpt-5.4-nano":  "none",
+	"gpt-5.4-pro":   "medium",
+	"gpt-5.5":       "none",
+	"gpt-5.5-pro":   "medium",
+	"gpt-5.6-luna":  "none",
+	"gpt-5.6-sol":   "none",
+	"gpt-5.6-terra": "none",
+	"gpt-6-astra":   "low",
+	"gpt-6-luna":    "none",
+	"gpt-6-sol":     "none",
+	"gpt-6.1-sol":   "low",
+	"gpt-6.1-terra": "none",
+	"gpt-6.2-astra": "low",
+	"gpt-6.2-sol":   "low",
+	"o3":            "low",
+	"o3-pro":        "low",
+}
+
+var datedSnapshot = regexp.MustCompile(`-\d{4}-\d{2}-\d{2}$`)
 
 func NewResponsesProvider(cfg LLMConfig) *ResponsesProvider {
 	pcfg, _ := cfg.Resolve(defaults)
@@ -36,6 +69,8 @@ func NewResponsesProvider(cfg LLMConfig) *ResponsesProvider {
 		headers:  make(http.Header, len(pcfg.Headers)),
 		client:   pcfg.HTTPClient,
 		retry:    pcfg.Retry,
+
+		providerThinking: cfg.UseProviderThinkingDefault,
 	}
 	if p.client == nil {
 		p.client = openaicompat.DefaultHTTPClient()
@@ -209,6 +244,11 @@ func (p *ResponsesProvider) BuildRequestBody(snapshot llm.Snapshot, settings llm
 	}
 	for k, v := range settings.Extra {
 		body[k] = v
+	}
+	if _, set := body["reasoning"]; !set && !p.providerThinking {
+		if effort, ok := reasoningDefaults[datedSnapshot.ReplaceAllString(strings.ToLower(settings.Model), "")]; ok {
+			body["reasoning"] = map[string]any{"effort": effort}
+		}
 	}
 	return body, nil
 }

@@ -196,6 +196,8 @@ func (s *SpeechTimeoutUserTurnStopStrategy) SetTTFSP99Latency(d time.Duration)
 
 The turn ends when all of these hold: the user is not speaking, `userSpeechTimeout` has passed since VAD said they stopped, the STT has delivered a final transcription or its P99 latency has passed, and (by default) there is transcribed text. Without VAD frames, the timeout starts when a final transcription arrives. Speech that resumes cancels the pending stop.
 
+Once the STT has sent a `TranscriptionFinalizedFrame`, a `TranscriptionFrame` with `Finalized` set, or a transcription with a `Speaker`, only a finalized transcription or a `TranscriptionFinalizedFrame` counts as the STT's final one; other final transcriptions add text and the P99 wait continues. A diarized transcript split into speaker runs therefore ends the turn on its last run. STT services that never set `Finalized` keep ending the wait on every final transcription.
+
 When a `SpeechControlParamsFrame` with non-nil `TurnParams` arrives (the VAD processor sends one when a turn analyzer is attached), the turn also waits for a `UserStoppedSpeakingFrame`, which that VAD processor sends only once the analyzer predicts the turn is complete or its `StopSecs` of silence pass. A `VADUserStoppedSpeakingFrame` at a pause then starts the timers but does not end the turn on its own. See [Turn-taking: Smart Turn](../guides/turn-taking.md#smart-turn).
 
 ### TurnAnalyzerUserTurnStopStrategy
@@ -204,7 +206,7 @@ When a `SpeechControlParamsFrame` with non-nil `TurnParams` arrives (the VAD pro
 func NewTurnAnalyzerUserTurnStopStrategy(analyzer turn.TurnAnalyzer) *TurnAnalyzerUserTurnStopStrategy
 ```
 
-On each final `TranscriptionFrame`, calls `analyzer.AnalyzeEndOfTurn()` and stops the turn when it returns `TurnComplete`. Inference metrics are reported. `Reset` clears the analyzer. The analyzer must be receiving audio: in this repository only `VADInputProcessor` with `WithTurnAnalyzer` feeds it.
+On each final `TranscriptionFrame` and each `TranscriptionFinalizedFrame`, calls `analyzer.AnalyzeEndOfTurn()` and stops the turn when it returns `TurnComplete`. Once the STT has shown it reports finalization (same rule as the speech-timeout strategy), final transcriptions without `Finalized` are not analyzed, so a diarized transcript is analyzed on its last speaker run. Inference metrics are reported. `Reset` clears the analyzer. The analyzer must be receiving audio: in this repository only `VADInputProcessor` with `WithTurnAnalyzer` feeds it.
 
 ### EagerUserTurnStopStrategy
 

@@ -756,3 +756,26 @@ func TestEmptyFinalizeConfirmationPushesTranscriptionFinalized(t *testing.T) {
 		t.Fatalf("confirmation after speech resumed finalized a turn: %d", n)
 	}
 }
+
+func TestSpeakerRunsFallBackToOneUnsplitTranscript(t *testing.T) {
+	if runs := SpeakerRuns("a b", []Word{{Text: "a", Speaker: "1"}, {Text: "b"}}); runs != nil {
+		t.Fatalf("runs with an unlabelled word = %v", runs)
+	}
+	if runs := SpeakerRuns("a b", []Word{{Text: "a", Speaker: "1"}, {Text: "zz", Speaker: "2"}}); runs != nil {
+		t.Fatalf("runs with an unmatched word = %v", runs)
+	}
+	p := newFakeStream()
+	r := newRig(t, NewStreaming("stt", p, Options{}), nil)
+	s := p.getSink(t)
+	s.Transcript(Transcript{Text: "one", Final: true, Finalized: true, Runs: []SpeakerRun{{Speaker: "B", Text: "one"}}})
+	s.Transcript(Transcript{Text: "two three", Final: true, Runs: []SpeakerRun{{Speaker: "A", Text: "two"}, {Speaker: "B", Text: "three"}}})
+	s.Transcript(Transcript{Text: "four", Final: true})
+	fs := r.down.waitFor(t, "four frames", atLeast[*frames.TranscriptionFrame](4))
+	ts := ofType[*frames.TranscriptionFrame](fs)
+	if ts[0].Speaker.Number != 1 || ts[1].Speaker.Number != 2 || ts[2].Speaker != ts[0].Speaker || ts[3].Speaker != nil {
+		t.Fatalf("speakers = %+v %+v %+v %+v", ts[0].Speaker, ts[1].Speaker, ts[2].Speaker, ts[3].Speaker)
+	}
+	if !ts[0].Finalized || ts[1].Finalized || ts[2].Finalized {
+		t.Fatal("finalized must follow the transcript and mark only its last run")
+	}
+}

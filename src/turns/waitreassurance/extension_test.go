@@ -2,6 +2,7 @@ package waitreassurance
 
 import (
 	"context"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -305,5 +306,26 @@ func TestSilentWaitInAPipelineStartsTheIntervalOver(t *testing.T) {
 	defer mu.Unlock()
 	if silentMarkers(up) == 0 {
 		t.Fatal("the silent decision did not reach the start of the pipeline")
+	}
+}
+
+func TestSilentMarkerCopiesAreBroadcastSiblings(t *testing.T) {
+	b := startBot(t, New(Config{}))
+	fs := b.reply(t, "∅")
+	var down *frames.LLMMarkerResponseFrame
+	for _, f := range fs {
+		if m, ok := f.(*frames.LLMMarkerResponseFrame); ok {
+			down = m
+		}
+	}
+	if down == nil {
+		t.Fatal("no downstream marker")
+	}
+	up := b.up.waitFor(t, "upstream marker", func(f frames.Frame) bool {
+		_, ok := f.(*frames.LLMMarkerResponseFrame)
+		return ok
+	})
+	if down.GetBroadcastSiblingID() != strconv.FormatUint(up.ID(), 10) || up.GetBroadcastSiblingID() != strconv.FormatUint(down.ID(), 10) {
+		t.Fatalf("siblings down=%q up=%q", down.GetBroadcastSiblingID(), up.GetBroadcastSiblingID())
 	}
 }

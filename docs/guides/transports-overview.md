@@ -43,6 +43,7 @@ Because each call gets its own handler goroutine and its own pipeline, one proce
 | WebSocket server | `transports.NewServer` | A telephony provider or client connects to you over WebSocket. Pair it with one of the serializers below. |
 | WebSocket client | `transports.Dial` | Your bot must connect out to someone else's WebSocket endpoint. See [WebSocket client](websocket-client.md). |
 | WebRTC | `webrtc.NewHandler` (package `transports/webrtc`) | Browsers or other WebRTC peers call your bot. See [WebRTC](webrtc.md). |
+| SIP | `sip.NewEndpoint` (package `transports/sip`) | A PBX, carrier or SIP phone calls the bot directly over SIP with G.711 over RTP, or the bot places calls; tested over loopback only. See [SIP](sip.md). |
 | Twilio Media Streams | `serializers.NewTwilioFrameSerializer` | Calls come from Twilio. See [Twilio](telephony-twilio.md). |
 | Telnyx media streaming | `serializers.NewTelnyxFrameSerializer` | Calls come from Telnyx. |
 | Plivo audio streams | `serializers.NewPlivoFrameSerializer` | Calls come from Plivo. |

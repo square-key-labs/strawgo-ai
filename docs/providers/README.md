@@ -134,6 +134,7 @@ These services replace the STT, LLM and TTS trio with one model. They are not bu
 | --- | --- | --- | --- | --- | --- |
 | OpenAI Realtime | `src/services/openai_realtime` | `NewLLMService`, `NewOpenAIRealtimeLLMService` | websocket | GA API, `gpt-realtime-2.1`, tools, server or semantic VAD, input transcription, noise reduction, truncation | mock-tested |
 | Gemini Live | `src/services/gemini` | `NewLiveService`, `NewGeminiLiveService` | websocket | `gemini-3.8-live`, tools, server VAD, context window compression | mock-tested |
+| Rime Realtime | `src/services/rime` | `NewRealtimeLLMService` | websocket | Prism, tools with fillers, settings updates without reconnect, interruption rules, speech speed, token usage | mock-tested |
 
 > [!NOTE]
 > Speechmatics STT and AWS Nova Sonic have no integration in this repository.

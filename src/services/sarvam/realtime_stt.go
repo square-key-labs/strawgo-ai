@@ -43,8 +43,8 @@ var supportedRealtimeModels = map[string]bool{
 var errorCodeCategories = map[string]frames.ErrorCategory{
 	"invalid_subscription_key": frames.ErrorCategoryAuthentication,
 	"beta_access_required":     frames.ErrorCategoryAuthorization,
-	"invalid_model":            frames.ErrorCategoryInvalidRequest,
-	"invalid_request":          frames.ErrorCategoryInvalidRequest,
+	"invalid_model":            frames.ErrorCategoryConfiguration,
+	"invalid_request":          frames.ErrorCategoryConfiguration,
 	"rate_limit_exceeded":      frames.ErrorCategoryRateLimit,
 	"quota_exceeded":           frames.ErrorCategoryQuota,
 }
@@ -365,7 +365,7 @@ func (s *RealtimeSTTService) onMessage(sink stt.Sink, raw []byte) {
 		}
 	case "error":
 		category := errorEventCategory(&msg)
-		refused := category == frames.ErrorCategoryAuthentication || category == frames.ErrorCategoryAuthorization || category == frames.ErrorCategoryInvalidRequest
+		refused := category.IsPermanent()
 		sink.Error(&sarvamError{msg: "realtime: " + string(raw), category: category}, refused)
 		if refused {
 			if session := s.session.Load(); session != nil {
@@ -380,7 +380,11 @@ func errorEventCategory(msg *realtimeMsg) frames.ErrorCategory {
 		return ""
 	}
 	if status, ok := msg.StatusCode.(float64); ok {
-		if c := frames.ClassifyHTTPStatus(int(status)); c != frames.ErrorCategoryUnknown {
+		switch c := frames.ClassifyHTTPStatus(int(status)); c {
+		case frames.ErrorCategoryInvalidRequest:
+			return frames.ErrorCategoryConfiguration
+		case frames.ErrorCategoryUnknown:
+		default:
 			return c
 		}
 	}

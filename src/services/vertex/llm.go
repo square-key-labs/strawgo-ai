@@ -32,6 +32,8 @@ type LLMConfig struct {
 	BaseURL         string
 	HTTPClient      *http.Client
 	Retry           gemini.RetryPolicy
+
+	UseProviderThinkingDefault bool
 }
 
 func NewProvider(config LLMConfig) (*gemini.Provider, error) {
@@ -68,6 +70,8 @@ func NewProvider(config LLMConfig) (*gemini.Provider, error) {
 		SafetySettings: config.SafetySettings,
 		HTTPClient:     config.HTTPClient,
 		Retry:          config.Retry,
+
+		UseProviderThinkingDefault: config.UseProviderThinkingDefault,
 	}), nil
 }
 

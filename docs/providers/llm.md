@@ -130,6 +130,7 @@ These packages all define `type LLMConfig = openaicompat.ServiceConfig`: `openai
 | `HTTPClient` | `*http.Client` | a shared client with connect and header timeouts | Replace to add a proxy or tracing. |
 | `Retry` | `httpretry.Policy` | zero (no retry) | Retries connection errors and slow first bytes. Enabled when `MaxAttempts` is greater than 1; `Backoff` defaults to 200 ms and `MaxBackoff` to 2 s. |
 | `ServiceOptions` | `[]llmservice.Option` | none | Options for the wrapping service: `WithName`, `WithSequentialFunctionCalls`, `WithFunctionCallTimeout`. |
+| `UseProviderThinkingDefault` | `bool` | false | Packages that send a per-model lowest reasoning default (OpenAI Responses, Sarvam) leave the field out when true, so the provider's own default applies. |
 
 `Settings.Extra` entries are copied into the JSON request body as top-level fields. An `Extra` key named `extra_body` whose value is a `map[string]any` is merged field by field.
 
@@ -158,6 +159,8 @@ Quirks the code handles:
 
 `openai.NewResponsesLLMService(cfg)` takes the same `LLMConfig` and calls `POST {BaseURL}/responses` instead. It sends `store: false`, streams reasoning summaries as thought frames, and copies `Settings.Extra` into the request body.
 
+When no `reasoning` field is set, the lowest effort the model supports is sent as `reasoning.effort`, from a per-model table for the GPT-5 and GPT-6 families, `o3` and `o3-pro` (for example `minimal` for `gpt-5`, `none` for `gpt-5.1`, `low` for `o3`). Other models get no default. Dated snapshots such as `gpt-5-2025-08-07` match their base model. Set `Settings.Extra["reasoning"]` to choose another effort, or `UseProviderThinkingDefault` to send none.
+
 ```go
 func newOpenAIResponses() *llmservice.Service {
 	return openai.NewResponsesLLMService(openai.LLMConfig{
@@ -184,7 +187,7 @@ Each package below has `NewLLMService(cfg LLMConfig) *llmservice.Service`, `NewP
 | `perplexity` | `https://api.perplexity.ai` | `sonar` | `PERPLEXITY_API_KEY` | `developer` becomes `user`; no `stream_options`; tools are never sent; no `seed` |
 | `qwen` | `https://dashscope-intl.aliyuncs.com/compatible-mode/v1` | `qwen-plus` | `DASHSCOPE_API_KEY` | `developer` becomes `user` |
 | `sambanova` | `https://api.sambanova.ai/v1` | `gemma-4-31B-it` | `SAMBANOVA_API_KEY` | `developer` becomes `user`; the default follows Pipecat, which says SambaNova retired `Meta-Llama-3.3-70B-Instruct`; SambaNova's public model list did not confirm that retirement as of 2026-12-07 |
-| `sarvam` | `https://api.sarvam.ai/v1` | `sarvam-m` | `SARVAM_API_KEY` | `developer` becomes `user`; constructors are `NewLLMService` and `NewLLMProvider` |
+| `sarvam` | `https://api.sarvam.ai/v2` (`/v1` for `sarvam-105b-conversations`) | `sarvam-105b` | `SARVAM_API_KEY` | key sent as `api-subscription-key`; `developer` becomes `user`; no `stream_options`; unknown models (see `sarvam.LLMModels`) log a warning; `reasoning_effort` defaults to `none` for `deepseekv4.1-flash` and `gemma4` and `low` for `glm5.3`, overridden by `Extra["reasoning_effort"]` or turned off by `UseProviderThinkingDefault`; constructors are `NewLLMService` and `NewLLMProvider`. Changed: the old default `sarvam-m` on `/v1` was replaced, and `LLMOptions()` and `DefaultLLMBaseURL` were removed (use `DefaultLLMAPIURL`). |
 | `together` | `https://api.together.xyz/v1` | `zai-org/GLM-5.2` | `TOGETHER_API_KEY` | `developer` becomes `user` |
 | `xai` | `https://api.x.ai/v1` | `grok-4.20-non-reasoning` | `XAI_API_KEY` | when the reported total counts reasoning tokens separately, they are added to completion tokens |
 
@@ -320,7 +323,8 @@ func newAnthropic() *llmservice.Service {
 | `Temperature` | `float64` | 0 (not sent) | Sent only when greater than 0. |
 | `MaxTokens` | `int` | 0 (not sent) | Sent only when greater than 0. |
 | `BaseURL` | `string` | `https://generativelanguage.googleapis.com/v1beta` | API root. |
-| `Thinking` | `*gemini.Thinking` | nil | `Budget` (`thinkingBudget`), `Level` (`thinkingLevel`), `IncludeThoughts`. |
+| `Thinking` | `*gemini.Thinking` | nil | `Budget` (`thinkingBudget`), `Level` (`thinkingLevel`), `IncludeThoughts`. When nil, the lowest setting the model supports is sent: `thinkingBudget` 0 for `gemini-2.5-flash` and `-lite`, 128 for `gemini-2.5-pro`, `thinkingLevel` `minimal` or `low` for Gemini 3 and later and Gemma 4. Other models get no thinking config. |
+| `UseProviderThinkingDefault` | `bool` | false | When true and `Thinking` is nil, no thinking config is sent, so the model's own default applies. |
 | `SafetySettings` | `[]map[string]any` | none | Sent as `safetySettings`. |
 | `HTTPClient` | `*http.Client` | a client with connect and header timeouts | |
 | `Retry` | `httpretry.Policy` | zero (no retry) | as in the shared table |
@@ -345,7 +349,7 @@ func newGemini() *llmservice.Service {
 | `ProjectID` | `string` | none | Required. |
 | `Location` | `string` | none | Required. `global` uses `https://aiplatform.googleapis.com`; any other value uses `https://{Location}-aiplatform.googleapis.com`. |
 | `Model` | `string` | `gemini-2.5-flash` | |
-| `SystemPrompt`, `Temperature`, `MaxTokens`, `Thinking`, `SafetySettings`, `HTTPClient`, `Retry` | | | as for Gemini |
+| `SystemPrompt`, `Temperature`, `MaxTokens`, `Thinking`, `UseProviderThinkingDefault`, `SafetySettings`, `HTTPClient`, `Retry` | | | as for Gemini, including the per-model thinking defaults |
 | `CredentialsJSON` | `[]byte` | none | Service-account JSON. When empty, Google Application Default Credentials are used (for example `GOOGLE_APPLICATION_CREDENTIALS`). |
 | `BaseURL` | `string` | derived from `Location` | |
 

@@ -160,6 +160,21 @@ type siblingSetter interface {
 	SetBroadcastSiblingID(id string)
 }
 
+func (s *Service) PushErrorFrame(errorFrame *frames.ErrorFrame) error {
+	s.ownErrors.Store(errorFrame, struct{}{})
+	defer s.ownErrors.Delete(errorFrame)
+	return s.PushFrame(errorFrame, frames.Upstream)
+}
+
+func (s *Service) PushInterruptionTaskFrame() error {
+	return s.PushFrame(frames.NewInterruptionTaskFrame(), frames.Upstream)
+}
+
+func (s *Service) isOwnError(ef *frames.ErrorFrame) bool {
+	_, own := s.ownErrors.Load(ef)
+	return own
+}
+
 func (s *Service) pushThrough(frame frames.Frame, direction frames.FrameDirection, exts []Extension) error {
 	out := []frames.Frame{frame}
 	for _, ext := range exts {
@@ -175,6 +190,10 @@ func (s *Service) pushThrough(frame frames.Frame, direction frames.FrameDirectio
 	}
 	var err error
 	for _, fr := range out {
+		if ef, ok := fr.(*frames.ErrorFrame); ok && direction == frames.Upstream && s.isOwnError(ef) {
+			err = errors.Join(err, s.BaseProcessor.PushErrorFrame(ef))
+			continue
+		}
 		err = errors.Join(err, s.BaseProcessor.PushFrame(fr, direction))
 	}
 	return err

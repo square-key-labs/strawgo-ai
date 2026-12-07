@@ -3,6 +3,7 @@ package stt
 import (
 	"context"
 	"fmt"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -23,6 +24,12 @@ type Transcript struct {
 	Final     bool
 	Finalized bool
 	Language  string
+	Runs      []SpeakerRun
+}
+
+type SpeakerRun struct {
+	Speaker string
+	Text    string
 }
 
 type Sink interface {
@@ -92,6 +99,9 @@ type Base struct {
 
 	transformsMu sync.RWMutex
 	transforms   []*textTransform
+
+	speakersMu sync.Mutex
+	speakers   map[string]*frames.TranscriptionSpeaker
 }
 
 func NewStreaming(name string, provider StreamingProvider, opts Options) *Base {
@@ -160,6 +170,10 @@ func (b *Base) SampleRate() int {
 		return rate
 	}
 	return DefaultSampleRate
+}
+
+func (b *Base) RequestFinalize() {
+	b.finalizeRequested.Store(true)
 }
 
 func (b *Base) Muted() bool {
@@ -427,11 +441,81 @@ func (s sink) Transcript(t Transcript) {
 	if t.Finalized {
 		s.b.finalizeRequested.Store(false)
 	}
-	f := frames.NewTranscriptionFrame(s.b.transformText(t.Text, TranscriptionFinal), true)
-	f.Language = t.Language
+	runs := t.Runs
+	if len(runs) == 0 {
+		runs = []SpeakerRun{{Text: t.Text}}
+	}
 	s.b.onFinal(t)
 	s.b.emitUsage()
-	_ = s.b.PushFrame(f, frames.Downstream)
+	for i, run := range runs {
+		f := frames.NewTranscriptionFrame(s.b.transformText(run.Text, TranscriptionFinal), true)
+		f.Language = t.Language
+		f.Finalized = t.Finalized && i == len(runs)-1
+		f.Speaker = s.b.speaker(run.Speaker)
+		_ = s.b.PushFrame(f, frames.Downstream)
+	}
+}
+
+func (b *Base) speaker(label string) *frames.TranscriptionSpeaker {
+	if label == "" {
+		return nil
+	}
+	b.speakersMu.Lock()
+	defer b.speakersMu.Unlock()
+	if sp, ok := b.speakers[label]; ok {
+		return sp
+	}
+	if b.speakers == nil {
+		b.speakers = map[string]*frames.TranscriptionSpeaker{}
+	}
+	sp := &frames.TranscriptionSpeaker{Label: label, Number: len(b.speakers) + 1}
+	b.speakers[label] = sp
+	return sp
+}
+
+type Word struct {
+	Text    string
+	Speaker string
+}
+
+func SpeakerRuns(transcript string, words []Word) []SpeakerRun {
+	if transcript == "" || len(words) == 0 {
+		return nil
+	}
+	type boundary struct {
+		speaker string
+		start   int
+	}
+	var bounds []boundary
+	cursor := 0
+	for _, w := range words {
+		if w.Speaker == "" || w.Text == "" {
+			return nil
+		}
+		i := strings.Index(transcript[cursor:], w.Text)
+		if i < 0 {
+			return nil
+		}
+		start := cursor + i
+		switch {
+		case len(bounds) == 0:
+			bounds = append(bounds, boundary{w.Speaker, 0})
+		case w.Speaker != bounds[len(bounds)-1].speaker:
+			bounds = append(bounds, boundary{w.Speaker, start})
+		}
+		cursor = start + len(w.Text)
+	}
+	var runs []SpeakerRun
+	for i, bd := range bounds {
+		end := len(transcript)
+		if i+1 < len(bounds) {
+			end = bounds[i+1].start
+		}
+		if text := strings.TrimSpace(transcript[bd.start:end]); text != "" {
+			runs = append(runs, SpeakerRun{Speaker: bd.speaker, Text: text})
+		}
+	}
+	return runs
 }
 
 func (s sink) Push(frame frames.Frame, direction frames.FrameDirection) {

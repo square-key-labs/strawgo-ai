@@ -5,7 +5,6 @@ import (
 	"encoding/json"
 	"fmt"
 	"strconv"
-	"time"
 
 	"github.com/square-key-labs/strawgo-ai/src/frames"
 )
@@ -51,81 +50,13 @@ func (s *RTVIClientSerializer) Serialize(dst []Message, frame frames.Frame) ([]M
 	return out, err
 }
 
-type rtviServerMessage struct {
-	Label string         `json:"label"`
-	Type  string         `json:"type"`
-	Data  map[string]any `json:"data"`
-}
-
 func (s *RTVIClientSerializer) Deserialize(msg Message) (frames.Frame, error) {
-	var m rtviServerMessage
+	var m map[string]any
 	if err := json.Unmarshal(msg.Data, &m); err != nil {
 		return nil, fmt.Errorf("rtvi client: %w", err)
 	}
-	if m.Label != rtviMessageLabel {
+	if m["label"] != rtviMessageLabel {
 		return nil, nil
 	}
-	d := m.Data
-	str := func(k string) string { v, _ := d[k].(string); return v }
-	switch m.Type {
-	case "bot-llm-started":
-		return frames.NewLLMFullResponseStartFrame(), nil
-	case "bot-llm-text":
-		return frames.NewLLMTextFrame(str("text")), nil
-	case "bot-llm-marker":
-		var markers []string
-		if list, ok := d["markers"].([]any); ok {
-			for _, v := range list {
-				if sv, ok := v.(string); ok {
-					markers = append(markers, sv)
-				}
-			}
-		}
-		return frames.NewLLMMarkerResponseFrame(str("raw"), str("text"), str("kind"), markers), nil
-	case "bot-llm-stopped":
-		return frames.NewLLMFullResponseEndFrame(), nil
-	case "bot-tts-text":
-		return frames.NewTTSTextFrame(str("text"), frames.TextTypeSentence, ""), nil
-	case "bot-started-speaking":
-		return frames.NewBotStartedSpeakingFrame(), nil
-	case "bot-stopped-speaking":
-		return frames.NewBotStoppedSpeakingFrame(), nil
-	case "bot-interrupted":
-		return frames.NewInterruptionFrame(), nil
-	case "llm-function-call-in-progress":
-		args, _ := d["arguments"].(map[string]any)
-		if args == nil {
-			args = map[string]any{}
-		}
-		return frames.NewFunctionCallInProgressFrame(str("tool_call_id"), str("function_name"), args, false), nil
-	case "llm-function-call-stopped":
-		if c, _ := d["cancelled"].(bool); c {
-			return frames.NewFunctionCallCancelFrame(str("tool_call_id"), str("function_name")), nil
-		}
-		f := frames.NewFunctionCallResultFrame(str("tool_call_id"), str("function_name"), d["result"], nil)
-		f.Arguments = map[string]any{}
-		return f, nil
-	case "user-transcription":
-		final := true
-		if v, ok := d["final"].(bool); ok {
-			final = v
-		}
-		ts, _ := time.Parse(time.RFC3339Nano, str("timestamp"))
-		if !final {
-			f := frames.NewInterimTranscriptionFrame(str("text"), str("user_id"))
-			if !ts.IsZero() {
-				f.Timestamp = ts
-			}
-			return f, nil
-		}
-		f := frames.NewTranscriptionFrame(str("text"), true)
-		if uid := str("user_id"); uid != "" {
-			f.SetMetadata("user_id", uid)
-		}
-		if !ts.IsZero() {
-			f.Timestamp = ts
-		}
-		return f, nil
-	}
-	return nil, nil
+	return frames.NewInputTransportMessageFrame(m), nil
 }

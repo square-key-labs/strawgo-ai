@@ -279,7 +279,7 @@ func (s *STTService) Connect(ctx context.Context, sink stt.Sink) error {
 }
 
 func (s *STTService) pingLoop(ctx context.Context, session *reconnect.Session) {
-	t := time.NewTicker(reconnectTick)
+	t := time.NewTicker(s.resume.tickEvery)
 	defer t.Stop()
 	for {
 		select {

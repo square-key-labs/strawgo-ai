@@ -343,7 +343,7 @@ func protobufServerConfig(handler transports.SessionHandler) transports.ServerCo
 
 ## RTVI client
 
-`NewRTVIClientSerializer()` is the client side of the RTVI protocol, for a Strawgo process that talks to an RTVI server. It sends audio as RTVI `raw-audio` messages and forwards only RTVI-labelled transport messages. Incoming RTVI events become frames: `bot-llm-started`, `bot-llm-text`, `bot-llm-stopped`, `bot-llm-marker`, `bot-tts-text`, `bot-started-speaking`, `bot-stopped-speaking`, `bot-interrupted`, `llm-function-call-in-progress`, `llm-function-call-stopped` and `user-transcription`. See the [RTVI guide](../guides/rtvi.md) for the server side.
+`NewRTVIClientSerializer()` is the client side of the RTVI protocol, for a Strawgo process that talks to an RTVI server. It sends audio as RTVI `raw-audio` messages and forwards only RTVI-labelled transport messages. Every incoming RTVI message becomes an `InputTransportMessageFrame` carrying the decoded JSON object, in the order the bot sent them; messages without the RTVI label are dropped. See the [RTVI guide](../guides/rtvi.md) for the server side.
 
 This returns the RTVI client serializer for one connection; like the protobuf serializer it takes no config:
 

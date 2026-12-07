@@ -905,3 +905,28 @@ func TestLiveServiceAppendedMessagesAnsweredWhenContextComesBack(t *testing.T) {
 		t.Fatalf("turn completion = %v", cc)
 	}
 }
+
+func TestLiveServiceThinkingLevelDefault(t *testing.T) {
+	thinkingFor := func(cfg LiveConfig) any {
+		raw, _ := json.Marshal(NewLiveService(cfg).setupMessage())
+		var msg map[string]any
+		_ = json.Unmarshal(raw, &msg)
+		return mustMap(t, mustMap(t, msg["setup"], "setup")["generationConfig"], "generationConfig")["thinkingConfig"]
+	}
+	budget := 512
+	for _, tc := range []struct {
+		name string
+		cfg  LiveConfig
+		want any
+	}{
+		{"thinking model gets the lowest level", LiveConfig{Model: "gemini-3.8-live-extended-thinking"}, map[string]any{"thinkingLevel": "LOW"}},
+		{"budget alone still gets a level", LiveConfig{Model: "gemini-3.8-live-extended-thinking", Thinking: &Thinking{Budget: &budget}}, map[string]any{"thinkingBudget": float64(512), "thinkingLevel": "LOW"}},
+		{"explicit level wins", LiveConfig{Model: "gemini-3.8-live-extended-thinking", Thinking: &Thinking{Level: "HIGH"}}, map[string]any{"thinkingLevel": "HIGH"}},
+		{"earlier thinking model has no default", LiveConfig{Model: "gemini-2.5-flash-exp-native-audio-thinking-dialog"}, nil},
+		{"non-thinking model has no default", LiveConfig{}, nil},
+	} {
+		if got := thinkingFor(tc.cfg); fmt.Sprint(got) != fmt.Sprint(tc.want) {
+			t.Fatalf("%s: thinkingConfig = %v, want %v", tc.name, got, tc.want)
+		}
+	}
+}

@@ -47,8 +47,10 @@ type TranscriptionFrame struct {
 	*DataFrame
 	Text      string
 	IsFinal   bool
+	Finalized bool
 	Language  string
 	Timestamp time.Time
+	Speaker   *TranscriptionSpeaker
 }
 
 func NewTranscriptionFrame(text string, isFinal bool) *TranscriptionFrame {

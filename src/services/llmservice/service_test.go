@@ -2191,3 +2191,58 @@ func TestExtensionCancelsInferenceInProgress(t *testing.T) {
 		t.Fatalf("response not closed: %v", names(fs))
 	}
 }
+
+type pushLog struct {
+	mu    sync.Mutex
+	names []string
+}
+
+func (p *pushLog) Order() int { return 0 }
+
+func (p *pushLog) FilterPushFrame(f frames.Frame, d frames.FrameDirection) []frames.Frame {
+	if d == frames.Upstream {
+		p.mu.Lock()
+		p.names = append(p.names, f.Name())
+		p.mu.Unlock()
+	}
+	return []frames.Frame{f}
+}
+
+func (p *pushLog) seen(name string) bool {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return slices.Contains(p.names, name)
+}
+
+func TestErrorAndInterruptionTaskFramesGoThroughExtensions(t *testing.T) {
+	h := newHarness(t, func(context.Context, llm.Snapshot, llm.Settings, func(llm.Event)) error {
+		return errors.New("boom")
+	}, nil)
+	log := &pushLog{}
+	if err := h.svc.AddExtension(log); err != nil {
+		t.Fatal(err)
+	}
+	h.generate(t, llm.NewContext(llm.User("u")))
+	h.up.waitForType(t, is[*frames.ErrorFrame], "error frame")
+	if err := h.svc.PushInterruptionTaskFrame(); err != nil {
+		t.Fatal(err)
+	}
+	h.up.waitForType(t, is[*frames.InterruptionTaskFrame], "interruption task frame")
+	for _, name := range []string{"ErrorFrame", "InterruptionTaskFrame"} {
+		if !log.seen(name) {
+			t.Fatalf("%s bypassed the extensions", name)
+		}
+	}
+}
+
+func TestStoppedServiceReleasesItsExtensions(t *testing.T) {
+	ext := &layer{name: "x", j: &journal{}}
+	a := New(&fakeProvider{name: "a"})
+	if err := a.AddExtension(ext); err != nil {
+		t.Fatal(err)
+	}
+	_ = a.Stop()
+	if err := New(&fakeProvider{name: "b"}).AddExtension(ext); err != nil {
+		t.Fatalf("extension still held after its service stopped: %v", err)
+	}
+}

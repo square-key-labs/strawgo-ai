@@ -17,7 +17,7 @@ import (
 //   - Starts after receiving BotStoppedSpeakingFrame
 //   - Resets/cancels on UserStartedSpeakingFrame (user started speaking)
 //   - Resets/cancels on BotStartedSpeakingFrame (bot started speaking again)
-//   - Resets/cancels on FunctionCallInProgressFrame (function call in progress)
+//   - Stays silent while a function call or background work is in progress
 //   - Can be reconfigured at runtime via UserIdleTimeoutUpdateFrame
 //
 // A timeout of 0 (default) disables idle detection entirely.
@@ -28,6 +28,9 @@ type UserIdleController struct {
 	timeout  time.Duration
 	timer    *time.Timer
 	timerGen uint64 // incremented on each new timer; goroutine checks to detect cancellation
+	calls    map[string]struct{}
+	work     map[string]struct{}
+	owed     bool
 }
 
 // NewUserIdleController creates a new UserIdleController with the given idle timeout.
@@ -35,6 +38,8 @@ type UserIdleController struct {
 func NewUserIdleController(timeout time.Duration) *UserIdleController {
 	c := &UserIdleController{
 		timeout: timeout,
+		calls:   make(map[string]struct{}),
+		work:    make(map[string]struct{}),
 	}
 	c.BaseProcessor = NewBaseProcessor("UserIdleController", c)
 	return c
@@ -42,29 +47,86 @@ func NewUserIdleController(timeout time.Duration) *UserIdleController {
 
 // HandleFrame processes frames to manage the idle timer state.
 func (c *UserIdleController) HandleFrame(ctx context.Context, frame frames.Frame, direction frames.FrameDirection) error {
-	switch frame.(type) {
+	switch f := frame.(type) {
 	case *frames.BotStoppedSpeakingFrame:
-		c.startIdleTimer()
+		c.botStopped()
 
-	case *frames.UserStartedSpeakingFrame:
+	case *frames.UserStartedSpeakingFrame, *frames.BotStartedSpeakingFrame:
+		c.setOwed(false)
 		c.cancelIdleTimer()
 
-	case *frames.BotStartedSpeakingFrame:
+	case *frames.FunctionCallsStartedFrame:
+		for _, call := range f.FunctionCalls {
+			c.track(c.calls, call.ToolCallID, true)
+		}
 		c.cancelIdleTimer()
 
 	case *frames.FunctionCallInProgressFrame:
+		c.track(c.calls, f.ToolCallID, true)
 		c.cancelIdleTimer()
 
+	case *frames.FunctionCallResultFrame:
+		if f.Properties == nil || f.Properties.IsFinal {
+			c.track(c.calls, f.ToolCallID, false)
+		}
+
+	case *frames.FunctionCallCancelFrame:
+		c.track(c.calls, f.ToolCallID, false)
+
+	case *frames.BackgroundWorkStartedFrame:
+		c.track(c.work, f.WorkID, true)
+		c.cancelIdleTimer()
+
+	case *frames.BackgroundWorkFinishedFrame:
+		if c.track(c.work, f.WorkID, false) && c.resumable() {
+			c.startIdleTimer()
+		}
+
 	case *frames.UserIdleTimeoutUpdateFrame:
-		updateFrame := frame.(*frames.UserIdleTimeoutUpdateFrame)
 		c.mu.Lock()
-		c.timeout = updateFrame.Timeout
+		c.timeout = f.Timeout
 		c.mu.Unlock()
-		logger.Debug("[%s] Idle timeout updated to %v", c.Name(), updateFrame.Timeout)
+		logger.Debug("[%s] Idle timeout updated to %v", c.Name(), f.Timeout)
 	}
 
 	// All frames pass through unchanged
 	return c.PushFrame(frame, direction)
+}
+
+func (c *UserIdleController) botStopped() {
+	c.mu.Lock()
+	c.owed = true
+	busy := len(c.calls) > 0 || len(c.work) > 0
+	c.mu.Unlock()
+	if !busy {
+		c.startIdleTimer()
+	}
+}
+
+func (c *UserIdleController) setOwed(owed bool) {
+	c.mu.Lock()
+	c.owed = owed
+	c.mu.Unlock()
+}
+
+func (c *UserIdleController) track(set map[string]struct{}, id string, add bool) bool {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if add {
+		set[id] = struct{}{}
+		return true
+	}
+	if _, ok := set[id]; !ok {
+		return false
+	}
+	delete(set, id)
+	return true
+}
+
+func (c *UserIdleController) resumable() bool {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.owed && len(c.calls) == 0 && len(c.work) == 0
 }
 
 // startIdleTimer starts (or restarts) the idle detection timer.

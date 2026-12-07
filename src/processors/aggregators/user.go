@@ -153,7 +153,7 @@ func (u *LLMUserAggregator) HandleFrame(ctx context.Context, frame frames.Frame,
 		if f.IsFinal && strings.TrimSpace(f.Text) != "" {
 			u.AppendToAggregation(f.Text)
 		}
-	case *frames.InterimTranscriptionFrame, *frames.TranslationFrame, *frames.EagerTranscriptionFrame:
+	case *frames.InterimTranscriptionFrame, *frames.TranslationFrame, *frames.EagerTranscriptionFrame, *frames.TranscriptionFinalizedFrame:
 	case *frames.UserBackchannelFrame:
 		if u.params.OnUserBackchannel != nil {
 			u.params.OnUserBackchannel(f.Text)
@@ -183,7 +183,13 @@ func (u *LLMUserAggregator) HandleFrame(ctx context.Context, frame frames.Frame,
 	case *frames.LLMSetToolsFrame:
 		u.applyMessagesFrame(frame)
 		err = u.PushFrame(frame, direction)
-	case *frames.LLMMessagesAppendFrame, *frames.LLMMessagesUpdateFrame, *frames.LLMMessagesTransformFrame, *frames.LLMSetToolChoiceFrame:
+	case *frames.LLMMessagesAppendFrame:
+		if u.realtimeLLM {
+			err = u.PushFrame(frame, direction)
+		} else if _, run := u.applyMessagesFrame(frame); run {
+			err = u.pushContext()
+		}
+	case *frames.LLMMessagesUpdateFrame, *frames.LLMMessagesTransformFrame, *frames.LLMSetToolChoiceFrame:
 		if _, run := u.applyMessagesFrame(frame); run {
 			err = u.pushContext()
 		}
@@ -260,7 +266,7 @@ func (u *LLMUserAggregator) updateMute(frame frames.Frame) bool {
 			*frames.VADUserStartedSpeakingFrame, *frames.VADUserStoppedSpeakingFrame,
 			*frames.ProposedUserStartedSpeakingFrame, *frames.ProposedUserStoppedSpeakingFrame,
 			*frames.AudioFrame, *frames.TranscriptionFrame, *frames.InterimTranscriptionFrame,
-			*frames.EagerTranscriptionFrame, *frames.UserBackchannelFrame:
+			*frames.EagerTranscriptionFrame, *frames.TranscriptionFinalizedFrame, *frames.UserBackchannelFrame:
 			suppress = true
 		}
 	}

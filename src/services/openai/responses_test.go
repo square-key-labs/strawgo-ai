@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -195,5 +196,32 @@ func TestResponsesRetryOnFirstByteTimeout(t *testing.T) {
 	}
 	if text != "ok" {
 		t.Fatalf("text = %q", text)
+	}
+}
+
+func TestResponsesReasoningDefaults(t *testing.T) {
+	snap := llm.Snapshot{Messages: []llm.Message{llm.User("hi")}}
+	for _, tc := range []struct {
+		name     string
+		cfg      LLMConfig
+		settings llm.Settings
+		want     any
+	}{
+		{"gpt-6.2-astra", LLMConfig{}, llm.Settings{Model: "gpt-6.2-astra"}, map[string]any{"effort": "low"}},
+		{"dated gpt-6.2-sol", LLMConfig{}, llm.Settings{Model: "gpt-6.2-sol-2026-11-01"}, map[string]any{"effort": "low"}},
+		{"gpt-5.4", LLMConfig{}, llm.Settings{Model: "gpt-5.4"}, map[string]any{"effort": "none"}},
+		{"unlisted", LLMConfig{}, llm.Settings{Model: "gpt-4.1"}, nil},
+		{"explicit reasoning wins", LLMConfig{}, llm.Settings{Model: "gpt-6.2-sol", Extra: map[string]any{"reasoning": map[string]any{"effort": "high"}}}, map[string]any{"effort": "high"}},
+		{"provider default kept", LLMConfig{UseProviderThinkingDefault: true}, llm.Settings{Model: "gpt-6.2-sol"}, nil},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			body, err := NewResponsesProvider(tc.cfg).BuildRequestBody(snap, tc.settings)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if fmt.Sprint(body["reasoning"]) != fmt.Sprint(tc.want) {
+				t.Fatalf("reasoning = %v, want %v", body["reasoning"], tc.want)
+			}
+		})
 	}
 }

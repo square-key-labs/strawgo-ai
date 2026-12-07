@@ -1,6 +1,6 @@
 # Speech-to-speech providers
 
-This page shows how to configure the two speech-to-speech integrations, OpenAI Realtime and Gemini Live: their config fields and defaults, a complete phone bot, and what you can change while a call is running. For the concepts and trade-offs, read the [speech-to-speech guide](../guides/speech-to-speech.md).
+This page shows how to configure the speech-to-speech integrations, OpenAI Realtime, Gemini Live and Rime Realtime: their config fields and defaults, a complete phone bot, and what you can change while a call is running. For the concepts and trade-offs, read the [speech-to-speech guide](../guides/speech-to-speech.md).
 
 > [!NOTE]
 > Neither integration has been verified against the live vendor API; both are tested against mock websocket servers. AWS Nova Sonic has no integration in this repository.
@@ -172,6 +172,7 @@ What it handles at runtime:
 | `OutputChannels` | `int` | 1 | |
 | `DisableVAD` | `bool` | false | When true, the pipeline's user speaking frames are sent as `activityStart` and `activityEnd`. |
 | `Tools` | `llm.Tools` | none | On Gemini 3.8 and later Live models (except thinking models) each function is declared `BLOCKING`, so the model waits for the result. |
+| `Thinking` | `*gemini.Thinking` | nil | Sent as `generationConfig.thinkingConfig`. On Gemini 3.8 and later thinking models, `thinkingLevel` defaults to `LOW` when `Level` is empty. |
 | `ContextWindowCompression` | `bool` | false | Sends `contextWindowCompression` with a sliding window, so long sessions are compressed instead of ending. |
 | `CompressionTriggerTokens` | `int` | 0 (the server's default, 80% of the context window) | Token count at which compression starts. |
 | `FunctionTimeout` | `time.Duration` | 0 | |
@@ -199,6 +200,50 @@ What it handles at runtime:
 | `LLMSetToolsFrame` | Tools are replaced and the session reconnects. |
 | `LLMMessagesAppendFrame` | After the first context, each message's text is sent as user client content without completing the turn; before it, nothing is sent. The turn completes when the context returns upstream from the assistant aggregator. Without context aggregators, start a conversation with an `LLMContextFrame`. |
 | `InterruptionFrame` | Output stops and interruptible function calls are cancelled. |
+
+## Rime Realtime
+
+`rime.NewRealtimeLLMService(cfg)` connects to Rime's Prism speech-to-speech API over a websocket. The key is sent as `Authorization: Bearer <key>`. Input audio is resampled to 16 kHz PCM; output is 24 kHz PCM.
+
+| Field | Type | Default | Meaning |
+| --- | --- | --- | --- |
+| `APIKey` | `string` | none | |
+| `Endpoint` | `string` | `wss://prism.api.rime.ai/v1/realtime` | |
+| `RequestID` | `string` | none | Sent as the `x-request-id` header. |
+| `SystemInstruction` | `string` | none | Sent as `instructions`. |
+| `Voice` | `string` | none (Rime's default) | |
+| `Tools` | `llm.Tools` | none | |
+| `ToolFillers` | `map[string]rime.PrismFiller` | none | Per tool, what Prism says while the tool runs (`prism_filler`). |
+| `NoInterruptOnSpeech` | `bool` | false | When true, user speech does not interrupt the reply (`interrupt_response: false`). |
+| `Speed` | `float64` | 0 (Rime's default) | Speech speed; Rime accepts 0.85 to 1.3. Not checked locally. |
+| `TurnDetection` | `rime.RealtimeTurnDetection` | zero | Eagerness, end-of-turn timeout and silence, interrupt minimum words and phrases, acknowledgment phrases. |
+| `Truncation` | `string` | none | `auto` or `disabled`. |
+| `TruncationRetentionRatio` | `float64` | 0 | When greater than 0, sent as a `retention_ratio` truncation and wins over `Truncation`. |
+| `FunctionTimeout` | `time.Duration` | 0 | |
+| `Backoff` | `realtime.Backoff` | 500 ms initial, 15 s max, 6 attempts | |
+| `Dialer` | `*websocket.Dialer` | `websocket.DefaultDialer` | |
+
+```go
+func newRime() *rime.RealtimeLLMService {
+	return rime.NewRealtimeLLMService(rime.RealtimeConfig{
+		APIKey:            os.Getenv("RIME_API_KEY"),
+		SystemInstruction: "You are a helpful voice assistant on a phone call.",
+	})
+}
+```
+
+What it handles at runtime:
+
+| Frame or event | Effect |
+| --- | --- |
+| first `LLMContextFrame` | The conversation is sent as history items and one reply is requested once Prism reports it is ready for input. |
+| `LLMMessagesAppendFrame` | Messages are sent as items; the reply comes when the context returns upstream from the assistant aggregator. |
+| `LLMSetToolsFrame` | Tools are replaced with a `session.update`, without reconnecting. |
+| `LLMUpdateSettingsFrame` | `SystemInstruction`, and `Extra` keys `voice`, `speed`, `truncation`, `interrupt_on_speech`, `interrupt_min_words`, `interrupt_phrases`, `acknowledgment_phrases`, are sent as a `session.update`. |
+| `InterruptionFrame` or user speech | The reply is cancelled and the played part of the assistant item is kept (`conversation.item.truncate`). |
+| function call | Results are sent back, then the reply continues as a tool continuation. A result that arrives after a newer reply started is reported in a new reply. |
+
+Token usage from `response.done` is emitted as usage metrics when they are enabled. After a reconnect the history is replayed without asking for a new reply; Pipecat's service does not reconnect.
 
 ## Change instructions during a call
 

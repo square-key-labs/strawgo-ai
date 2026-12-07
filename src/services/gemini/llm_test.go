@@ -2,6 +2,7 @@ package gemini
 
 import (
 	"errors"
+	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -219,6 +220,40 @@ func TestGeminiHTTPErrorIsClassified(t *testing.T) {
 			}
 			if got := frames.ClassifyError(err); got != tc.category {
 				t.Fatalf("category = %q, want %q", got, tc.category)
+			}
+		})
+	}
+}
+
+func TestGeminiThinkingDefaults(t *testing.T) {
+	level := func(level string) map[string]any { return map[string]any{"thinkingLevel": level} }
+	for _, tc := range []struct {
+		name  string
+		cfg   ProviderConfig
+		model string
+		want  map[string]any
+	}{
+		{"gemini 4 carbon", ProviderConfig{}, "gemini-4-carbon", level("low")},
+		{"gemini 4 hydrogen by resource path", ProviderConfig{}, "publishers/google/models/gemini-4-hydrogen", level("low")},
+		{"gemini 4 neon", ProviderConfig{}, "gemini-4-neon", level("low")},
+		{"gemini 4 argon", ProviderConfig{}, "gemini-4-argon", level("low")},
+		{"versioned 2.5 flash", ProviderConfig{}, "gemini-2.5-flash-001", map[string]any{"thinkingBudget": float64(0)}},
+		{"3.6 flash", ProviderConfig{}, "gemini-3.6-flash", level("minimal")},
+		{"unlisted model", ProviderConfig{}, "gemini-flash-latest", nil},
+		{"explicit setting wins", ProviderConfig{Thinking: &Thinking{Level: "high"}}, "gemini-4-carbon", level("high")},
+		{"provider default kept", ProviderConfig{UseProviderThinkingDefault: true}, "gemini-4-carbon", nil},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			srv, _, bodies := newGeminiSSEServer(t, `{"candidates":[{"content":{"parts":[{"text":"ok"}]},"finishReason":"STOP"}]}`)
+			cfg := tc.cfg
+			cfg.URL = func(string) string { return srv.URL }
+			if _, err := streamAll(t, NewProvider(cfg), llm.NewContext(llm.User("x")).Snapshot(), llm.Settings{Model: tc.model}); err != nil {
+				t.Fatal(err)
+			}
+			gen, _ := (<-bodies)["generationConfig"].(map[string]any)
+			got, _ := gen["thinkingConfig"].(map[string]any)
+			if fmt.Sprint(got) != fmt.Sprint(tc.want) {
+				t.Fatalf("thinkingConfig = %v, want %v", got, tc.want)
 			}
 		})
 	}

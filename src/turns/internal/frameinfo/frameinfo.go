@@ -140,3 +140,21 @@ func HasTurnParams(frame any) bool {
 	f := v.FieldByName("TurnParams")
 	return f.IsValid() && f.Kind() == reflect.Interface && !f.IsNil()
 }
+
+func IsFinalized(frame any) bool {
+	v, ok := structValue(frame)
+	if !ok {
+		return false
+	}
+	f := v.FieldByName("Finalized")
+	return f.IsValid() && f.Kind() == reflect.Bool && f.Bool()
+}
+
+func HasSpeaker(frame any) bool {
+	v, ok := structValue(frame)
+	if !ok {
+		return false
+	}
+	f := v.FieldByName("Speaker")
+	return f.IsValid() && f.Kind() == reflect.Pointer && !f.IsNil()
+}

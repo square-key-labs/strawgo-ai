@@ -532,3 +532,81 @@ func speakSegment(t *testing.T, s processors.FrameProcessor, down *collector) {
 	})
 	_ = s.QueueFrame(frames.NewVADUserStoppedSpeakingFrame(0), frames.Downstream)
 }
+
+func TestDeepgramSegmentedSTT_DiarizedSpeakerRuns(t *testing.T) {
+	var mu sync.Mutex
+	var gotQuery url.Values
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		gotQuery = r.URL.Query()
+		mu.Unlock()
+		_, _ = w.Write([]byte(`{"results":{"channels":[{"alternatives":[{"transcript":"Hi there. Hello, who is this?","words":[
+			{"word":"hi","punctuated_word":"Hi","speaker":0},{"word":"there","punctuated_word":"there.","speaker":0},
+			{"word":"hello","punctuated_word":"Hello,","speaker":1},{"word":"who","punctuated_word":"who","speaker":1},
+			{"word":"is","punctuated_word":"is","speaker":1},{"word":"this","punctuated_word":"this?","speaker":1}]}]}]}}`))
+	}))
+	t.Cleanup(server.Close)
+	s := NewSegmentedSTTService(SegmentedSTTConfig{APIKey: "k", BaseURL: server.URL, SampleRate: 16000, Diarize: true})
+	_, down := wire(t, s)
+	speakSegment(t, s, down)
+	waitFor(t, "two runs", func() bool { return len(transcripts(down.frames())) == 2 })
+	var runs []*frames.TranscriptionFrame
+	for _, f := range down.frames() {
+		if tf, ok := f.(*frames.TranscriptionFrame); ok {
+			runs = append(runs, tf)
+		}
+	}
+	if runs[0].Text != "Hi there." || runs[1].Text != "Hello, who is this?" {
+		t.Fatalf("runs = %q %q", runs[0].Text, runs[1].Text)
+	}
+	if runs[0].Speaker == nil || *runs[0].Speaker != (frames.TranscriptionSpeaker{Label: "0", Number: 1}) ||
+		runs[1].Speaker == nil || *runs[1].Speaker != (frames.TranscriptionSpeaker{Label: "1", Number: 2}) {
+		t.Fatalf("speakers = %+v %+v", runs[0].Speaker, runs[1].Speaker)
+	}
+	if !runs[1].Finalized || runs[0].Finalized {
+		t.Fatalf("finalized = %v %v, want only the last run", runs[0].Finalized, runs[1].Finalized)
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	if gotQuery.Get("diarize_model") != "latest" || gotQuery.Has("diarize") {
+		t.Fatalf("diarize query = %v", gotQuery)
+	}
+}
+
+func TestFluxForceEndTurnByHandConfirmsAnEmptyResult(t *testing.T) {
+	url := wsServer(t, func(_ *http.Request, conn *websocket.Conn) {
+		_ = conn.WriteMessage(websocket.TextMessage, []byte(`{"type":"Connected"}`))
+		started := false
+		for {
+			mt, data, err := conn.ReadMessage()
+			if err != nil {
+				return
+			}
+			if mt == websocket.BinaryMessage && !started {
+				started = true
+				_ = conn.WriteMessage(websocket.TextMessage, []byte(`{"type":"TurnInfo","event":"StartOfTurn","transcript":""}`))
+			}
+			if strings.Contains(string(data), `"ForceEndTurn"`) {
+				_ = conn.WriteMessage(websocket.TextMessage, []byte(`{"type":"TurnInfo","event":"EndOfTurn","trigger":"manual","transcript":""}`))
+			}
+		}
+	})
+	s := NewFluxSTTService(FluxConfig{APIKey: "k", BaseURL: url, SampleRate: 16000})
+	_, down := wire(t, s)
+	_ = s.QueueFrame(frames.NewStartFrame(), frames.Downstream)
+	_ = s.QueueFrame(frames.NewAudioFrame(make([]byte, 640), 16000, 1), frames.Downstream)
+	waitFor(t, "start of turn", func() bool {
+		s.mu.Lock()
+		defer s.mu.Unlock()
+		return s.userSpeaking
+	})
+	s.ForceEndTurn()
+	waitFor(t, "finalized confirmation", func() bool {
+		for _, f := range down.frames() {
+			if _, ok := f.(*frames.TranscriptionFinalizedFrame); ok {
+				return true
+			}
+		}
+		return false
+	})
+}

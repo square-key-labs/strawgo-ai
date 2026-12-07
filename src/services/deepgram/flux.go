@@ -351,6 +351,7 @@ func (s *FluxSTTService) ForceEndTurn() {
 	if !speaking || session == nil || !session.Connected() {
 		return
 	}
+	s.RequestFinalize()
 	session.Send(websocket.TextMessage, forceEndTurnMessage)
 }
 
@@ -591,16 +592,13 @@ func (s *FluxSTTService) onTurnInfo(msg *fluxMessage) {
 			s.watchdog.Stop()
 		}
 		s.mu.Unlock()
-		confident := s.confident(msg)
-		switch {
-		case s.vadForce:
-			text := ""
-			if confident {
-				text = msg.Transcript
-			}
-			s.sink.Transcript(stt.Transcript{Text: text, Final: true, Finalized: msg.Trigger == "manual", Language: s.language(msg)})
-		case confident:
-			s.sink.Transcript(stt.Transcript{Text: msg.Transcript, Final: true, Finalized: true, Language: s.language(msg)})
+		manual := msg.Trigger == "manual"
+		text := ""
+		if s.confident(msg) {
+			text = msg.Transcript
+		}
+		if text != "" || manual {
+			s.sink.Transcript(stt.Transcript{Text: text, Final: true, Finalized: manual || !s.vadForce, Language: s.language(msg)})
 		}
 		s.proposeTurn(func() frames.Frame { return frames.NewProposedUserStoppedSpeakingFrame() })
 		if s.cfg.OnEndOfTurn != nil {

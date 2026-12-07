@@ -372,6 +372,7 @@ func TestServiceSwitcherFailoverOnlyWhenUnusable(t *testing.T) {
 		frames.ErrorCategoryConnectivity,
 		frames.ErrorCategoryServer,
 		frames.ErrorCategoryInvalidRequest,
+		frames.ErrorCategoryQuota,
 		frames.ErrorCategoryUnknown,
 	} {
 		mustQueue(t, task, frames.NewTextFrame("fail:"+string(category)))
@@ -383,7 +384,7 @@ func TestServiceSwitcherFailoverOnlyWhenUnusable(t *testing.T) {
 			t.Fatalf("%s marked the service unusable", category)
 		}
 	}
-	mustQueue(t, task, frames.NewTextFrame("fail:quota"))
+	mustQueue(t, task, frames.NewTextFrame("fail:authentication"))
 	expectSwitch(t, switched, s2)
 	mustQueue(t, task, frames.NewTextFrame("x"))
 	mustQueue(t, task, frames.NewTextFrame("fail:configuration"))

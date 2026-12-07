@@ -382,6 +382,31 @@ func TestSplitSentencesKeepsAbbreviations(t *testing.T) {
 	}
 }
 
+func TestSplitSentencesTurkishAndPolishAbbreviations(t *testing.T) {
+	for _, tc := range [][]string{
+		{"Kartınızın 3. taksiti yarın ödenecek.", "Başka bir sorunuz var mı?"},
+		{"Randevunuz Doç. Dr. Ayşe Kaya ile yarın.", "Lütfen erken gelin."},
+		{"Kartınız Bağdat Cad. No: 12 adresine gönderildi.", "Yarın elinizde olur."},
+		{"Spotkanie 5 maja 2026 r. o godz. 10 w biurze.", "Proszę być wcześniej."},
+		{"Please close the door.", "Then sit down."},
+		{"Mein Gate is 3.", "Then board."},
+	} {
+		if got := SplitSentences(strings.Join(tc, " ")); strings.Join(got, "|") != strings.Join(tc, "|") {
+			t.Fatalf("sentences = %q", got)
+		}
+	}
+}
+
+func TestOrdinalWaitsForNextWord(t *testing.T) {
+	p := newFakeTTS()
+	r := newRig(t, NewStreaming("tts", p, Options{}), nil)
+	llmTurn(r, "Kartınızın 3. ", "taksiti yarın ödenecek. ", "Başka bir sorunuz var mı?")
+	r.down.waitFor(t, "llm end", atLeast[*frames.LLMFullResponseEndFrame](1))
+	if got := strings.Join(spokenTexts(p), "|"); got != "Kartınızın 3. taksiti yarın ödenecek.|Başka bir sorunuz var mı?" {
+		t.Fatalf("speaks = %q", got)
+	}
+}
+
 func TestTextFrameOutsideTurnSpokenImmediately(t *testing.T) {
 	p := newFakeTTS()
 	r := newRig(t, NewStreaming("tts", p, Options{}), nil)
@@ -1121,5 +1146,73 @@ func TestHTTPContextStaysOpenWhileSentenceSynthesizes(t *testing.T) {
 	want := "llm-start|started|audio|text:First one.|audio|text:Second one.|stopped|llm-end"
 	if got := strings.Join(relevant(fs), "|"); got != want {
 		t.Fatalf("frames\n got %s\nwant %s", got, want)
+	}
+}
+
+func TestMarkdownFilterUpstreamCases(t *testing.T) {
+	cases := map[string]string{
+		"# Title #":                        "Title",
+		"###### Title ######":              "Title",
+		"## Subtitle ###":                  "Subtitle",
+		"## Title ##\n\nBody":              "Title\n\nBody",
+		"## Title ##  \r\nBody":            "Title\r\nBody",
+		"## ##":                            "",
+		"#\nBody":                          "\nBody",
+		"#\r\nBody":                        "\r\nBody",
+		"## Title   ":                      "Title",
+		"# Press `#`":                      "Press #",
+		"# **Title ##**":                   "Title ##",
+		"# [Press #](https://example.com)": "Press #",
+		"# - item ##":                      "item",
+		"## C#":                            "C#",
+		"## Title#":                        "Title#",
+		`## Literal \#`:                    "Literal #",
+		"#hashtag":                         "#hashtag",
+		"####### Literal ##":               "####### Literal ##",
+		"Text # Title ##":                  "Text # Title ##",
+		"> ## Quoted ##":                   "Quoted",
+		"> A quote.":                       "A quote.",
+		"> **Note:** a quote.":             "Note: a quote.",
+		"> - item one\n> - item two":       "item one\nitem two",
+		"> # Heading":                      "Heading",
+		"> > Nested quote.":                "Nested quote.",
+		">> Nested quote.":                 "Nested quote.",
+		"> 1. First":                       "1. First",
+		"> a\n>\n> b":                      "a\n\nb",
+		"> a\r\n> b":                       "a\r\nb",
+		"a > b":                            "a > b",
+		"5 >= 3":                           "5 >= 3",
+		"Set my\\_var\\_name first":        "Set my_var_name first",
+		"Use \\_init\\_ here":              "Use _init_ here",
+		"\\# Not a heading":                "# Not a heading",
+		"\\- Not a bullet":                 "- Not a bullet",
+		"\\[Not a link\\](x)":              "[Not a link](x)",
+		"Keep \\~\\~this\\~\\~":            "Keep ~~this~~",
+		"A \\\\ backslash":                 "A \\ backslash",
+		"Code `a\\_b` stays":               "Code a\\_b stays",
+		"C:\\Users\\me":                    "C:\\Users\\me",
+		"**Great question!**":              "Great question!",
+		"**Note: _this matters!_**":        "Note: this matters!",
+		"I loved *Oklahoma!*.":             "I loved Oklahoma!.",
+	}
+	for in, want := range cases {
+		if got := (MarkdownFilter{}).Filter(in); got != want {
+			t.Errorf("Filter(%q) = %q, want %q", in, got, want)
+		}
+	}
+}
+
+func TestEmphasisCloserStaysWithItsSentence(t *testing.T) {
+	text := "**Great question!** Let me explain. **Note: _this matters!_** I loved *Oklahoma!*. It was great. _Really?_"
+	for _, size := range []int{1, 3, len(text)} {
+		a := sentenceAggregator{}
+		var got []string
+		for i := 0; i < len(text); i += size {
+			a.add(text[i:min(i+size, len(text))], func(s string) { got = append(got, (MarkdownFilter{}).Filter(s)) })
+		}
+		got = append(got, (MarkdownFilter{}).Filter(a.flush()))
+		if strings.Join(got, "|") != "Great question! Let me explain.|Note: this matters! I loved Oklahoma!.|It was great.|Really?" {
+			t.Fatalf("chunk %d: %q", size, got)
+		}
 	}
 }

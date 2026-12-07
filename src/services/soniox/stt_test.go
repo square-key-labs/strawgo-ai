@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"strconv"
 	"strings"
 	"sync"
 	"testing"
@@ -55,6 +56,11 @@ type fakeSoniox struct {
 	audio       [][]byte
 	reconnected []byte
 	refuse      bool
+	dropAfter   int
+	lastRequest int
+	pong        bool
+	failResume  bool
+	pingsAfter  int
 	first       chan *websocket.Conn
 }
 
@@ -63,6 +69,10 @@ func (f *fakeSoniox) serve(t *testing.T) string {
 	f.first = make(chan *websocket.Conn, 1)
 	upgrader := websocket.Upgrader{}
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/resume" && f.failResume {
+			http.Error(w, "unavailable", http.StatusServiceUnavailable)
+			return
+		}
 		conn, err := upgrader.Upgrade(w, r, nil)
 		if err != nil {
 			return
@@ -81,16 +91,19 @@ func (f *fakeSoniox) serve(t *testing.T) string {
 		} else {
 			f.configs = append(f.configs, first)
 		}
-		refuse := f.refuse
+		refuse, dropAfter, lastRequest := f.refuse, f.dropAfter, f.lastRequest
 		firstStream := len(f.configs) == 1 && !resume
 		f.mu.Unlock()
 		switch {
 		case resume && refuse:
 			_ = conn.WriteMessage(websocket.TextMessage, []byte(`{"error_type":"reconnect_failed","error_message":"stream gone"}`))
 		case resume:
-			_ = conn.WriteMessage(websocket.TextMessage, []byte(`{"type":"reconnected","reconnect_token":"t2","last_request":2}`))
+			_ = conn.WriteMessage(websocket.TextMessage, []byte(`{"type":"reconnected","reconnect_token":"t2","last_request":`+strconv.Itoa(lastRequest)+`}`))
 		default:
 			_ = conn.WriteMessage(websocket.TextMessage, []byte(`{"type":"reconnect","reconnect_url":"`+f.url+`/resume","reconnect_token":"t1"}`))
+		}
+		if firstStream && dropAfter == 0 {
+			f.first <- conn
 		}
 		count := 0
 		for {
@@ -99,6 +112,21 @@ func (f *fakeSoniox) serve(t *testing.T) string {
 				return
 			}
 			if mt != websocket.BinaryMessage {
+				var ping struct {
+					Type string `json:"type"`
+					ID   int    `json:"id"`
+				}
+				if json.Unmarshal(data, &ping) == nil && ping.Type == "ping" {
+					f.mu.Lock()
+					if count >= 2 {
+						f.pingsAfter++
+					}
+					pong := f.pong
+					f.mu.Unlock()
+					if pong {
+						_ = conn.WriteMessage(websocket.TextMessage, []byte(`{"type":"pong","id":`+strconv.Itoa(ping.ID)+`}`))
+					}
+				}
 				continue
 			}
 			f.mu.Lock()
@@ -108,7 +136,7 @@ func (f *fakeSoniox) serve(t *testing.T) string {
 			}
 			f.mu.Unlock()
 			count++
-			if firstStream && count == 2 {
+			if firstStream && dropAfter > 0 && count == dropAfter {
 				_ = conn.WriteMessage(websocket.TextMessage, []byte(`{"seq":1,"tokens":[{"text":"hel","is_final":false}]}`))
 				f.first <- conn
 				return
@@ -126,11 +154,14 @@ func (f *fakeSoniox) snapshot() (configs, resumes []map[string]any, reconnected 
 	return append([]map[string]any(nil), f.configs...), append([]map[string]any(nil), f.resumes...), append([]byte(nil), f.reconnected...)
 }
 
-func startSoniox(t *testing.T, cfg STTConfig) (*STTService, *recorder) {
+func startSoniox(t *testing.T, cfg STTConfig, tune func(*STTService)) (*STTService, *recorder) {
 	t.Helper()
 	cfg.APIKey = "k"
 	cfg.SampleRate = 16000
 	s := NewSTTService(cfg)
+	if tune != nil {
+		tune(s)
+	}
 	rec := &recorder{}
 	ctx, cancel := context.WithCancel(context.Background())
 	t.Cleanup(cancel)
@@ -146,9 +177,9 @@ func marked(b byte) []byte {
 }
 
 func TestSonioxReconnectResumesTheStreamAndResendsWhatWasMissing(t *testing.T) {
-	fake := &fakeSoniox{}
+	fake := &fakeSoniox{dropAfter: 2, lastRequest: 2}
 	url := fake.serve(t)
-	s, rec := startSoniox(t, STTConfig{URL: url, EnableReconnect: true})
+	s, rec := startSoniox(t, STTConfig{URL: url, EnableReconnect: true}, nil)
 	s.SendAudio(marked(1))
 	s.SendAudio(marked(2))
 	conn := <-fake.first
@@ -184,10 +215,9 @@ func TestSonioxReconnectResumesTheStreamAndResendsWhatWasMissing(t *testing.T) {
 }
 
 func TestSonioxRefusedReconnectStartsAFreshStream(t *testing.T) {
-	fake := &fakeSoniox{refuse: true}
+	fake := &fakeSoniox{refuse: true, dropAfter: 2}
 	url := fake.serve(t)
-	s, rec := startSoniox(t, STTConfig{URL: url, EnableReconnect: true})
-	s.resume.retryDelay = 10 * time.Millisecond
+	s, rec := startSoniox(t, STTConfig{URL: url, EnableReconnect: true}, func(s *STTService) { s.resume.retryDelay = 10 * time.Millisecond })
 	s.SendAudio(marked(1))
 	s.SendAudio(marked(2))
 	conn := <-fake.first
@@ -230,4 +260,88 @@ func TestSonioxEmptyFinalizeConfirmationIsReported(t *testing.T) {
 	if len(rec.transcripts) != 1 || rec.transcripts[0].Text != "" || !rec.transcripts[0].Finalized {
 		t.Fatalf("transcripts = %+v", rec.transcripts)
 	}
+}
+
+func shortReconnect(s *STTService) {
+	s.resume.pingEvery = 30 * time.Millisecond
+	s.resume.timeout = 150 * time.Millisecond
+	s.resume.window = 300 * time.Millisecond
+	s.resume.tickEvery = 5 * time.Millisecond
+}
+
+func TestSonioxPongAcknowledgesWhatWasSentBeforeThePing(t *testing.T) {
+	fake := &fakeSoniox{pong: true, lastRequest: 0}
+	url := fake.serve(t)
+	s, _ := startSoniox(t, STTConfig{URL: url, EnableReconnect: true}, shortReconnect)
+	conn := <-fake.first
+	s.SendAudio(marked(1))
+	s.SendAudio(marked(2))
+	eventually(t, "a ping after the audio", func() bool {
+		fake.mu.Lock()
+		defer fake.mu.Unlock()
+		return fake.pingsAfter >= 2
+	})
+	fake.mu.Lock()
+	fake.pong = false
+	fake.mu.Unlock()
+	time.Sleep(20 * time.Millisecond)
+	s.SendAudio(marked(3))
+	eventually(t, "audio 3", func() bool {
+		fake.mu.Lock()
+		defer fake.mu.Unlock()
+		return len(fake.audio) == 3
+	})
+	_ = conn.UnderlyingConn().Close()
+	eventually(t, "resent audio", func() bool { _, _, got := fake.snapshot(); return len(got) >= 1 })
+	time.Sleep(50 * time.Millisecond)
+	if _, _, got := fake.snapshot(); string(got) != "\x03" {
+		t.Fatalf("resent = %v, want only the audio after the acknowledged ping", got)
+	}
+}
+
+func TestSonioxOverduePongReconnectsToTheStream(t *testing.T) {
+	fake := &fakeSoniox{lastRequest: 0}
+	url := fake.serve(t)
+	s, rec := startSoniox(t, STTConfig{URL: url, EnableReconnect: true}, shortReconnect)
+	<-fake.first
+	s.SendAudio(marked(1))
+	eventually(t, "a resume after the pong was overdue", func() bool { _, resumes, _ := fake.snapshot(); return len(resumes) == 1 })
+	eventually(t, "unacknowledged audio resent", func() bool { _, _, got := fake.snapshot(); return string(got) == "\x01" })
+	configs, _, _ := fake.snapshot()
+	if len(configs) != 1 {
+		t.Fatalf("configs = %d, want the stream resumed, not restarted", len(configs))
+	}
+	rec.mu.Lock()
+	defer rec.mu.Unlock()
+	if len(rec.errs) != 0 {
+		t.Fatalf("errors = %v", rec.errs)
+	}
+}
+
+func TestSonioxReconnectWindowExpiryStartsAFreshStream(t *testing.T) {
+	fake := &fakeSoniox{dropAfter: 2, failResume: true}
+	url := fake.serve(t)
+	s, _ := startSoniox(t, STTConfig{URL: url, EnableReconnect: true}, shortReconnect)
+	s.SendAudio(marked(1))
+	s.SendAudio(marked(2))
+	<-fake.first
+	began := time.Now()
+	eventually(t, "drop noticed", func() bool {
+		s.resume.mu.Lock()
+		defer s.resume.mu.Unlock()
+		return s.resume.offline
+	})
+	s.SendAudio(marked(3))
+	eventually(t, "fresh stream", func() bool { configs, _, _ := fake.snapshot(); return len(configs) == 2 })
+	if d := time.Since(began); d < 300*time.Millisecond {
+		t.Fatalf("fresh stream after %v, before the reconnect window closed", d)
+	}
+	if _, resumes, _ := fake.snapshot(); len(resumes) != 0 {
+		t.Fatalf("resumed = %d", len(resumes))
+	}
+	eventually(t, "audio held during the outage sent on the fresh stream", func() bool {
+		fake.mu.Lock()
+		defer fake.mu.Unlock()
+		return fake.audio[len(fake.audio)-1][0] == 3
+	})
 }

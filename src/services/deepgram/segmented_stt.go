@@ -33,6 +33,8 @@ type SegmentedSTTConfig struct {
 	DetectLanguage bool
 	SmartFormat    bool
 	FillerWords    bool
+	Diarize        bool
+	DiarizeModel   string
 	Keyterms       []string
 	RedactUsage    *bool
 	MIPOptOut      *bool
@@ -65,6 +67,9 @@ func NewSegmentedSTTService(config SegmentedSTTConfig) *SegmentedSTTService {
 	}
 	if config.Language == "" {
 		config.Language = DefaultSegmentedLanguage
+	}
+	if config.DiarizeModel == "" {
+		config.DiarizeModel = "latest"
 	}
 	baseURL := config.BaseURL
 	if baseURL == "" {
@@ -99,6 +104,9 @@ func (s *SegmentedSTTService) query() url.Values {
 	q.Set("punctuate", "true")
 	q.Set("smart_format", strconv.FormatBool(s.cfg.SmartFormat))
 	q.Set("filler_words", strconv.FormatBool(s.cfg.FillerWords))
+	if s.cfg.Diarize {
+		q.Set("diarize_model", s.cfg.DiarizeModel)
+	}
 	for _, k := range s.cfg.Keyterms {
 		q.Add("keyterm", k)
 	}
@@ -151,6 +159,11 @@ type prerecordedResponse struct {
 			Alternatives     []struct {
 				Transcript string   `json:"transcript"`
 				Languages  []string `json:"languages"`
+				Words      []struct {
+					Word           string `json:"word"`
+					PunctuatedWord string `json:"punctuated_word"`
+					Speaker        *int   `json:"speaker"`
+				} `json:"words"`
 			} `json:"alternatives"`
 		} `json:"channels"`
 	} `json:"results"`
@@ -188,7 +201,21 @@ func (s *SegmentedSTTService) Transcribe(ctx context.Context, wav []byte) (stt.T
 	if language == "" {
 		language = s.Settings().Language
 	}
-	return stt.Transcript{Text: strings.TrimSpace(alt.Transcript), Language: language}, nil
+	t := stt.Transcript{Text: strings.TrimSpace(alt.Transcript), Language: language}
+	if s.cfg.Diarize {
+		words := make([]stt.Word, len(alt.Words))
+		for i, w := range alt.Words {
+			words[i].Text = w.PunctuatedWord
+			if words[i].Text == "" {
+				words[i].Text = w.Word
+			}
+			if w.Speaker != nil {
+				words[i].Speaker = strconv.Itoa(*w.Speaker)
+			}
+		}
+		t.Runs = stt.SpeakerRuns(t.Text, words)
+	}
+	return t, nil
 }
 
 func errorDetail(body []byte) string {

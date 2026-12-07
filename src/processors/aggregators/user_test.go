@@ -6,16 +6,24 @@ import (
 	"testing"
 	"time"
 
+	"fmt"
+	"github.com/gorilla/websocket"
 	"github.com/square-key-labs/strawgo-ai/src/audio/turn"
 	"github.com/square-key-labs/strawgo-ai/src/frames"
 	"github.com/square-key-labs/strawgo-ai/src/llm"
+	"github.com/square-key-labs/strawgo-ai/src/pipeline"
 	"github.com/square-key-labs/strawgo-ai/src/processors"
 	"github.com/square-key-labs/strawgo-ai/src/services/llmservice"
+	"github.com/square-key-labs/strawgo-ai/src/services/openai_realtime"
 	"github.com/square-key-labs/strawgo-ai/src/strawtest"
 	"github.com/square-key-labs/strawgo-ai/src/turns"
 	"github.com/square-key-labs/strawgo-ai/src/turns/user_mute"
 	"github.com/square-key-labs/strawgo-ai/src/turns/user_start"
 	"github.com/square-key-labs/strawgo-ai/src/turns/user_stop"
+	"net/http"
+	"net/http/httptest"
+	"slices"
+	"strings"
 )
 
 type neverStop struct{}
@@ -1641,5 +1649,153 @@ func TestUserAggregator_RestoredAcknowledgementDoesNotOutliveAMute(t *testing.T)
 	down.waitFor(t, "LLMContextFrame", 3*time.Second)
 	if msgs := userMessages(c); len(msgs) != 1 || msgs[0] != "book a table" {
 		t.Fatalf("turn 1.5s later carries the old acknowledgement: %q", msgs)
+	}
+}
+
+type finalizedStop struct{ seen chan struct{} }
+
+func (s finalizedStop) ShouldStop(frame any) bool {
+	if _, ok := frame.(*frames.TranscriptionFinalizedFrame); ok {
+		s.seen <- struct{}{}
+		return true
+	}
+	return false
+}
+func (finalizedStop) Reset() {}
+
+func TestUserAggregator_TranscriptionFinalizedReachesStopStrategiesOnly(t *testing.T) {
+	for _, muted := range []bool{false, true} {
+		stop := finalizedStop{seen: make(chan struct{}, 4)}
+		strategies := turns.UserTurnStrategies{
+			StartStrategies: []user_start.UserTurnStartStrategy{user_start.NewTranscriptionUserTurnStartStrategy(true)},
+			StopStrategies:  []user_stop.UserTurnStopStrategy{stop},
+		}
+		if muted {
+			strategies.MuteStrategies = []user_mute.UserMuteStrategy{muteAll{}}
+		}
+		c := llm.NewContext()
+		u, down, _ := startUserAggregator(t, c, UserAggregatorParams{Strategies: strategies}, true)
+		_ = u.QueueFrame(frames.NewTranscriptionFrame("hello", true), frames.Downstream)
+		_ = u.QueueFrame(frames.NewTranscriptionFinalizedFrame(), frames.Downstream)
+		_ = u.QueueFrame(frames.NewTextFrame("barrier"), frames.Downstream)
+		down.waitFor(t, "TextFrame", time.Second)
+		if n := countNamed(down.get(), "TranscriptionFinalizedFrame"); n != 0 {
+			t.Fatalf("muted=%v: finalized frame passed downstream %d times", muted, n)
+		}
+		select {
+		case <-stop.seen:
+			if muted {
+				t.Fatal("a muted user's finalized transcript reached the stop strategies")
+			}
+		default:
+			if !muted {
+				t.Fatal("the stop strategies never saw the finalized transcript")
+			}
+		}
+		if got := userMessages(c); !muted && (len(got) != 1 || got[0] != "hello") {
+			t.Fatalf("user messages = %q", userMessages(c))
+		}
+	}
+}
+
+type realtimeMock struct {
+	mu     sync.Mutex
+	events []map[string]any
+	server *httptest.Server
+}
+
+func newRealtimeMock(t *testing.T) *realtimeMock {
+	t.Helper()
+	m := &realtimeMock{}
+	upgrader := websocket.Upgrader{CheckOrigin: func(*http.Request) bool { return true }}
+	m.server = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		conn, err := upgrader.Upgrade(w, r, nil)
+		if err != nil {
+			return
+		}
+		defer conn.Close()
+		for {
+			var ev map[string]any
+			if err := conn.ReadJSON(&ev); err != nil {
+				return
+			}
+			m.mu.Lock()
+			m.events = append(m.events, ev)
+			m.mu.Unlock()
+			switch ev["type"] {
+			case "session.update":
+				_ = conn.WriteJSON(map[string]any{"type": "session.updated"})
+			case "response.create":
+				_ = conn.WriteJSON(map[string]any{"type": "response.done", "response": map[string]any{"status": "completed"}})
+			}
+		}
+	}))
+	t.Cleanup(m.server.Close)
+	return m
+}
+
+func (m *realtimeMock) summary() []string {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	var out []string
+	for _, ev := range m.events {
+		switch ev["type"] {
+		case "response.create":
+			out = append(out, "response")
+		case "conversation.item.create":
+			item, _ := ev["item"].(map[string]any)
+			content, _ := item["content"].([]any)
+			text := ""
+			if len(content) > 0 {
+				part, _ := content[0].(map[string]any)
+				text, _ = part["text"].(string)
+			}
+			out = append(out, fmt.Sprintf("%v:%s", item["role"], text))
+		}
+	}
+	return out
+}
+
+func (m *realtimeMock) waitFor(t *testing.T, want []string) {
+	t.Helper()
+	deadline := time.Now().Add(3 * time.Second)
+	for !slices.Equal(m.summary(), want) {
+		if time.Now().After(deadline) {
+			t.Fatalf("realtime service got %q, want %q", m.summary(), want)
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+}
+
+func TestRealtimeAppendedMessageReachesTheServiceAndIsAnswered(t *testing.T) {
+	mock := newRealtimeMock(t)
+	svc := openai_realtime.NewLLMService(openai_realtime.LLMConfig{APIKey: "k", Endpoint: "ws" + strings.TrimPrefix(mock.server.URL, "http")})
+	conversation := llm.NewContext(llm.User("hello"))
+	pair := NewContextAggregatorPair(conversation, ContextAggregatorPairParams{})
+	cfg := pipeline.DefaultPipelineTaskConfig()
+	cfg.CancelOnIdleTimeout = false
+	task := pipeline.NewPipelineTaskWithConfig(pipeline.NewPipeline([]processors.FrameProcessor{pair.User(), svc, pair.Assistant()}), cfg)
+	done := make(chan struct{})
+	go func() {
+		_ = task.Run(context.Background())
+		close(done)
+	}()
+	t.Cleanup(func() {
+		_ = task.QueueFrame(frames.NewEndFrame())
+		select {
+		case <-done:
+		case <-time.After(3 * time.Second):
+			task.Cancel()
+			<-done
+		}
+	})
+
+	_ = task.QueueFrame(frames.NewLLMRunFrame())
+	mock.waitFor(t, []string{"user:hello", "response"})
+
+	_ = task.QueueFrame(frames.NewLLMMessagesAppendFrame([]llm.Message{llm.User("what time is it")}, true))
+	mock.waitFor(t, []string{"user:hello", "response", "user:what time is it", "response"})
+	if got := userMessages(conversation); len(got) != 2 || got[1] != "what time is it" {
+		t.Fatalf("context user messages = %q", got)
 	}
 }

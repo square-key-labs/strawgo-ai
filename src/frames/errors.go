@@ -24,7 +24,7 @@ const (
 
 func (c ErrorCategory) IsPermanent() bool {
 	switch c {
-	case ErrorCategoryAuthentication, ErrorCategoryAuthorization, ErrorCategoryQuota, ErrorCategoryConfiguration:
+	case ErrorCategoryAuthentication, ErrorCategoryAuthorization, ErrorCategoryConfiguration:
 		return true
 	}
 	return false

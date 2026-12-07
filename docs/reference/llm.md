@@ -472,7 +472,7 @@ Extensions wrap the service in layers. A lower `Order` sits closer to the servic
 | `InstructionExtension` | Each request. Instructions follow `Settings().SystemInstruction`, closest extension first, separated by blank lines. |
 | `ToolExtension` | Each request, closest first. `registered` holds the registered functions and the tools of closer extensions. A tool with a `Handler` can be called like a registered function; one without only advertises its schema. A context tool of the same name wins. |
 | `FrameWatcher` | Every incoming frame, outermost first, before the service handles it. |
-| `PushFilter` | Every frame the service pushes, closest first. It returns the frames to push in the same direction: the frame, nothing, or more. It runs while the service holds its output lock, so it must never push itself. |
+| `PushFilter` | Every frame the service pushes, closest first, its own `ErrorFrame`s and `InterruptionTaskFrame`s included. It returns the frames to push in the same direction: the frame, nothing, or more. It runs while the service holds its output lock, so it must never push itself. |
 | `CallFilter` | The function calls about to run, closest first. A dropped call is never run or announced. |
 | `RequestObserver` | Each request snapshot, after tools and instructions are added. |
 | `Attacher` | Once, at `AddExtension`. `Host.Push` sends a frame through the extensions outside this one; `RunCalls` runs calls through their `CallFilter`s; `Queue` hands a frame to the service as if it came from the pipeline; `CancelInference` stops the inference for `c` if it is the one running, and reports whether it did. |

@@ -70,6 +70,7 @@ type Service struct {
 	builtins     *builtins
 	builtinsOnce sync.Once
 	inference    atomic.Pointer[generation]
+	ownErrors    sync.Map
 
 	outMu sync.Mutex
 	gate  speculationGate

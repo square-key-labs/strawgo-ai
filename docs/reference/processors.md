@@ -268,7 +268,7 @@ func pronunciationFix() *processors.TextTransformProcessor {
 | `PassthroughProcessor` | `NewPassthroughProcessor(name string, logFrames bool)` | Forwards everything; optionally logs frame names at debug level. |
 | `TextGeneratorProcessor` | `NewTextGeneratorProcessor(messages []string)` | Demo source: after `StartFrame`, pushes each message as a `TextFrame` 200 ms apart. |
 | `TextPrinterProcessor` | `NewTextPrinterProcessor()` | Demo sink: prints each `TextFrame` to stdout and forwards it. |
-| `UserIdleController` | `NewUserIdleController(timeout time.Duration)` | Pushes `UserIdleTimeoutFrame` downstream when the user stays silent for `timeout` after the bot stops speaking. 0 disables. See [aggregators](aggregators.md#idle-detection). |
+| `UserIdleController` | `NewUserIdleController(timeout time.Duration)` | Pushes `UserIdleTimeoutFrame` downstream when the user stays silent for `timeout` after the bot stops speaking. Stays silent while a function call or background work is in progress; when the last background work finishes after the bot stopped, the timer starts again. Results and finishes for unknown IDs are ignored. 0 disables. See [aggregators](aggregators.md#idle-detection). |
 | `AudioGuard` | `NewAudioGuard()`, `NewAudioGuardShadow()` | Drops `TTSAudioFrame`s that do not belong to the current TTS context, so stale audio never plays after an interruption. The shadow variant only logs. Place it between TTS and the output transport. |
 
 Option tables:

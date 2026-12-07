@@ -223,6 +223,7 @@ func TestRealtimeSTTFatalErrorEventStopsRetryingWhenRefusedForGood(t *testing.T)
 		{"invalid key by status", `{"event":"error","is_fatal":true,"status_code":401,"code":"x","message":"bad key"}`, true},
 		{"model not enabled by code", `{"event":"error","is_fatal":true,"code":"beta_access_required","message":"beta"}`, true},
 		{"rejected setting", `{"event":"error","is_fatal":true,"code":"invalid_request","message":"bad"}`, true},
+		{"rejected setting by status", `{"event":"error","is_fatal":true,"status_code":400,"message":"bad"}`, true},
 		{"rate limit retried", `{"event":"error","is_fatal":true,"code":"rate_limit_exceeded","message":"slow"}`, false},
 		{"quota retried", `{"event":"error","is_fatal":true,"status_code":402,"message":"credits"}`, false},
 		{"non-fatal invalid config", `{"event":"error","is_fatal":false,"code":"invalid_request","message":"bad update"}`, false},

@@ -46,6 +46,7 @@ type LiveConfig struct {
 
 	ContextWindowCompression bool
 	CompressionTriggerTokens int
+	Thinking                 *Thinking
 }
 
 type LiveService struct {
@@ -260,6 +261,9 @@ func (s *LiveService) setupMessage() map[string]any {
 			"voiceConfig": map[string]any{"prebuiltVoiceConfig": map[string]any{"voiceName": s.cfg.Voice}},
 		}
 	}
+	if tc := s.thinkingConfig(); len(tc) > 0 {
+		gen["thinkingConfig"] = tc
+	}
 	setup := map[string]any{
 		"model":                    modelPath(s.cfg.Model),
 		"generationConfig":         gen,
@@ -317,6 +321,27 @@ func (s *LiveService) declaresBlockingTools() bool {
 	major, minor, ok := s.modelVersion()
 	atLeast38 := ok && (major > 3 || major == 3 && minor >= 8)
 	return atLeast38 && !strings.Contains(s.cfg.Model, "thinking")
+}
+
+func (s *LiveService) thinkingConfig() map[string]any {
+	tc := map[string]any{}
+	if th := s.cfg.Thinking; th != nil {
+		if th.Budget != nil {
+			tc["thinkingBudget"] = *th.Budget
+		}
+		if th.Level != "" {
+			tc["thinkingLevel"] = th.Level
+		}
+		if th.IncludeThoughts {
+			tc["includeThoughts"] = true
+		}
+	}
+	major, minor, ok := s.modelVersion()
+	reasonsInBackground := strings.Contains(s.cfg.Model, "thinking") && ok && (major > 3 || major == 3 && minor >= 8)
+	if _, set := tc["thinkingLevel"]; !set && reasonsInBackground {
+		tc["thinkingLevel"] = "LOW"
+	}
+	return tc
 }
 
 func markBlocking(tools []map[string]any) {
