@@ -17,7 +17,6 @@ import (
 //   - Starts after receiving BotStoppedSpeakingFrame
 //   - Resets/cancels on UserStartedSpeakingFrame (user started speaking)
 //   - Resets/cancels on BotStartedSpeakingFrame (bot started speaking again)
-//   - Stays silent while a function call or background work is in progress
 //   - Can be reconfigured at runtime via UserIdleTimeoutUpdateFrame
 //
 // A timeout of 0 (default) disables idle detection entirely.
