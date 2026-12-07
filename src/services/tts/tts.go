@@ -28,6 +28,7 @@ const (
 type Word struct {
 	Text  string
 	Start time.Duration
+	End   time.Duration
 }
 
 type Sink interface {
