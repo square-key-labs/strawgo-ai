@@ -131,7 +131,8 @@ func (o *Observer) Interested(frame frames.Frame, direction frames.FrameDirectio
 		*frames.FunctionCallsStartedFrame, *frames.FunctionCallInProgressFrame, *frames.FunctionCallCancelFrame,
 		*frames.FunctionCallResultFrame, *frames.ExternalFunctionCallsStartedFrame,
 		*frames.ExternalFunctionCallInProgressFrame, *frames.ExternalFunctionCallResultFrame,
-		*frames.ExternalFunctionCallCancelFrame, *ServerMessageFrame, *ServerResponseFrame, *ConfigureObserverFrame:
+		*frames.ExternalFunctionCallCancelFrame, *frames.FlowNodeEnteredFrame, *ServerMessageFrame, *ServerResponseFrame,
+		*ConfigureObserverFrame:
 		return true
 	}
 	return false
@@ -352,6 +353,17 @@ func (o *Observer) handle(frame frames.Frame) {
 		}
 	case *frames.ExternalFunctionCallCancelFrame:
 		o.reportFunctionCall(phaseStopped, f.FunctionName, f.ToolCallID, nil, nil, true)
+	case *frames.FlowNodeEnteredFrame:
+		if o.clientAtLeast(2, 4, 0) {
+			o.send(NewMessage(TypeFlowNodeEntered, FlowNodeEnteredData{
+				Node:             f.Node,
+				PreviousNode:     f.PreviousNode,
+				Function:         f.Function,
+				Metadata:         f.NodeMetadata,
+				FunctionMetadata: f.FunctionMetadata,
+				Parent:           f.Parent,
+			}))
+		}
 	case *ServerMessageFrame:
 		o.send(NewMessage(TypeServerMessage, f.Data))
 	case *ServerResponseFrame:

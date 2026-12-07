@@ -189,6 +189,7 @@ A `flows.Node` is one step of the conversation:
 | `PreActions`, `PostActions` | actions run before and after the node's messages are queued |
 | `ContextStrategy` | how the history is handled on entry; nil uses `Config.ContextStrategy` |
 | `WaitForUser` | when `true`, the bot does not speak on entry; it waits for the caller |
+| `Metadata` | your own data, such as an editor's id for the node; never sent to the LLM |
 
 A `RoleMessage` stays in effect until a later node sets a different one.
 
@@ -200,8 +201,9 @@ A `RoleMessage` stays in effect until a later node sets a different one.
 2. The pre-actions run.
 3. The node's functions and the global functions are registered on the LLM service. Functions no longer offered are unregistered.
 4. Three frames are queued: an `LLMUpdateSettingsFrame` with the role message, the node's messages (appended or replacing the history, depending on the context strategy), and an `LLMSetToolsFrame`. All three survive interruptions, and the context aggregators apply them in order.
-5. Unless `WaitForUser` is set, an `LLMRunFrame` is queued so the bot speaks first.
-6. The post-actions run. With `WaitForUser`, they are deferred until the bot next stops speaking.
+5. `Config.OnNodeEntered` is called with a `flows.NodeEntered`: the node, the node left, the function that moved the flow, both metadata maps, and the running node for a subflow. A `FlowNodeEnteredFrame` is queued too, which the [RTVI](rtvi.md) observer sends to the client as `flow-node-entered`.
+6. Unless `WaitForUser` is set, an `LLMRunFrame` is queued so the bot speaks first.
+7. The post-actions run. With `WaitForUser`, they are deferred until the bot next stops speaking.
 
 ## Functions and transitions
 
@@ -381,11 +383,14 @@ Pass `flow.Initial()` to `manager.Initialize` and `flow.GlobalFunctions()` to `f
 | --- | --- |
 | `initial_node` | the node to start in |
 | `nodes.<name>.role_message`, `task_messages` | as on `flows.Node`; message roles are `system`, `developer`, `user` or `assistant` |
-| `nodes.<name>.functions[]` | `name`, `description`, `properties`, `required`, `handler`, `transition_to`, `transition_only`, `cancel_on_interruption`, `timeout_secs` |
+| `nodes.<name>.functions[]` | `name`, `description`, `properties`, `required`, `handler`, `transition_to`, `transition_only`, `cancel_on_interruption`, `timeout_secs`, `metadata` |
+| `nodes.<name>.metadata` | your own data for the node |
+| `nodes.<name>.flow`, `return_to` | run a subflow instead of prompting, and where its `return` leads |
 | `nodes.<name>.pre_actions`, `post_actions` | each has a `type`; `text`, `handler` and `append_text_to_context` where relevant; other keys become `Params` |
 | `nodes.<name>.context_strategy` | `append`, `reset` or `reset_with_summary` (with `summary_prompt`) |
 | `nodes.<name>.respond_immediately` | `false` sets `WaitForUser` |
 | `global_functions[]` | functions offered in every node |
+| `flows.<id>` | a subflow: `initial_node` and `nodes`, run by any node that names it as its `flow` |
 
 Functions:
 
@@ -404,7 +409,10 @@ Actions: `tts_say` needs `text`; `end_conversation` takes optional `text`; `func
 - handlers or action handlers missing from the registry;
 - transitions to nodes that do not exist, or branches without cases;
 - an unknown `context_strategy`, or `reset_with_summary` without `summary_prompt`;
-- nodes that cannot be reached from `initial_node`.
+- nodes that cannot be reached from `initial_node`;
+- subflows that are unknown, never run, or return without a `return_to`.
+
+Subflow nodes are built as `<node>.<subflow node>`; the [Flows reference](../reference/flows.md#subflows) has the rules.
 
 ```go
 flow, err := flows.LoadJSON(data, registry)

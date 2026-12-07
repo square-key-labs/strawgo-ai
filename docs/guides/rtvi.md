@@ -150,7 +150,7 @@ dc.onopen = () => {
     label: "rtvi-ai",
     type: "client-ready",
     id: "ready-1",
-    data: { version: "2.3.0", about: { library: "hand-written-page" } }
+    data: { version: "2.4.0", about: { library: "hand-written-page" } }
   }));
   document.getElementById("hello").disabled = false;
 };
@@ -172,19 +172,19 @@ document.getElementById("hello").onclick = () => dc.send(JSON.stringify({
 1. The client sends `client-ready` with its protocol version:
 
    ```json
-   {"label": "rtvi-ai", "type": "client-ready", "id": "ready-1", "data": {"version": "2.3.0", "about": {"library": "hand-written-page"}}}
+   {"label": "rtvi-ai", "type": "client-ready", "id": "ready-1", "data": {"version": "2.4.0", "about": {"library": "hand-written-page"}}}
    ```
 
 2. The processor records the version (read it with `ClientVersion()`), pushes an `InputTransportStartAudioStreamingFrame`, and calls `OnClientReady`. If the version is missing, malformed, or has a major version other than 2 (or the legacy 1), it also sends an `error-response`, but carries on.
 3. Unless `Params.DisableAutoBotReady` is set, it replies with `bot-ready`, using the client's `id`:
 
    ```json
-   {"label": "rtvi-ai", "type": "bot-ready", "id": "ready-1", "data": {"version": "2.3.0", "about": {"library": "strawgo-ai", "library_version": "v0.1.0"}}}
+   {"label": "rtvi-ai", "type": "bot-ready", "id": "ready-1", "data": {"version": "2.4.0", "about": {"library": "strawgo-ai", "library_version": "v0.1.0"}}}
    ```
 
    `about` comes from `Params.About` if set; otherwise it names the library and the Strawgo module version found in your binary's build info. `Params.Capabilities` adds a `capabilities` object. With `DisableAutoBotReady`, call `rtviProc.SetBotReady(about)` yourself when your bot is ready, for example after loading user data.
 
-`IsClientReady()` and `IsBotReady()` report the state. `OnBotStarted` runs once when the pipeline starts.
+`IsClientReady()` and `IsBotReady()` report the state. Until `client-ready` arrives, the bot sends messages as it does to a client of its own protocol version, so a greeting started before the handshake reaches a newer client in full. From `client-ready` on, the client's version decides which messages it gets. `OnBotStarted` runs once when the pipeline starts.
 
 ## Messages the bot sends
 
@@ -204,7 +204,7 @@ document.getElementById("hello").onclick = () => dc.send(JSON.stringify({
 | `user-input` | Transcriptions, `send-text` messages and backchannels, with `input_type` | `UserInputEnabled` (on) |
 | `user-llm-text` | The user text the LLM was given | `UserLLMEnabled` (on) |
 | `bot-llm-started`, `bot-llm-text`, `bot-llm-stopped` | The LLM's response as it streams | `BotLLMEnabled` (on) |
-| `bot-transcription` | LLM text grouped into sentences | `BotLLMEnabled` (on) |
+| `bot-transcription` | LLM text grouped into sentences. Deprecated in the RTVI protocol: read `bot-output`, which carries the same sentences and how far they were spoken | `BotLLMEnabled` (on) |
 | `bot-llm-marker` | A response marker from the LLM | `BotLLMMarkerEnabled` (off) |
 | `bot-tts-started`, `bot-tts-text`, `bot-tts-stopped` | TTS activity and the text being spoken | `BotTTSEnabled` (on) |
 | `bot-output` | Spoken text with progress (`spoken_status`, `spoken_progress`) | `BotOutputEnabled` (on) |
@@ -213,6 +213,9 @@ document.getElementById("hello").onclick = () => dc.send(JSON.stringify({
 | `llm-function-call-started`, `llm-function-call-in-progress`, `llm-function-call-stopped` | Function call lifecycle | `FunctionCallReportLevel` (see below) |
 | `stt-raw-text`, `llm-raw-text`, `tts-raw-text` | Raw text streams, for clients 2.2.0 or newer | `STTRawTextEnabled`, `LLMRawTextEnabled`, `TTSRawTextEnabled` (off) |
 | `user-audio-level`, `bot-audio-level` | Smoothed volume every `AudioLevelPeriod` (150 ms) | `UserAudioLevelEnabled`, `BotAudioLevelEnabled` (off) |
+| `flow-node-entered` | A [flow](flows.md) entered a node: `node`, and when set `previous_node`, `function`, `metadata`, `function_metadata`, `parent`. Sent from a `frames.FlowNodeEnteredFrame`, to clients of protocol 2.4.0 or later | always |
+
+The bot never sends `bot-tts-audio`: its audio reaches the client through the transport. The RTVI protocol deprecates that message.
 
 Other observer settings: `IgnoredSources` (processor names to ignore), `SkipTextTypes` (text types to leave out of `bot-output`), and `AudioLevelPeriod`.
 
@@ -251,7 +254,7 @@ You can change some settings mid-call by pushing an `rtvi.ConfigureObserverFrame
 | `send-text` | `content`, optional `options` | Adds `content` as a user message and runs the LLM. |
 | `send-file` | `file` (`format`, `name`, `source`), optional `content`, `options` | Adds an image or file to the conversation. |
 | `llm-function-call-result` | `function_name`, `tool_call_id`, `arguments`, `result` | Pushes a `FunctionCallResultFrame`. |
-| `raw-audio`, `raw-audio-batch` | `base64Audio` or `base64AudioBatch`, `sampleRate`, `numChannels` | Pushes 16-bit PCM audio frames. |
+| `raw-audio`, `raw-audio-batch` | `base64Audio` (`raw-audio`) or `base64AudioBatch` (`raw-audio-batch`), `sampleRate`, `numChannels` | Pushes 16-bit PCM audio frames. A message missing a field or with audio that isn't base64 gets an `error-response`, and a batch with one bad chunk pushes none of its audio. |
 | `dtmf` | `buttons` (array of `"0"`-`"9"`, `"*"`, `"#"`) | Pushes `InputDTMFFrame`s. |
 
 Unknown types get an `error-response` with `Unsupported type ...`.

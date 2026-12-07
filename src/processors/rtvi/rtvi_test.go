@@ -577,3 +577,113 @@ func TestDTMFAudioAndDisconnect(t *testing.T) {
 		t.Fatalf("upstream frame = %T", fs[0])
 	}
 }
+
+func TestMessagesBeforeClientReadyUseServerVersion(t *testing.T) {
+	cases := []struct {
+		version  string
+		wantRaw  bool
+		wantNode bool
+	}{
+		{"", true, true},
+		{"2.1.0", false, false},
+		{"2.3.0", true, false},
+		{"2.4.0", true, true},
+	}
+	for _, c := range cases {
+		p, down, _ := newRTVI(t, Params{})
+		if c.version != "" {
+			client(t, p, "client-ready", "r", map[string]any{"version": c.version})
+		}
+		down.reset()
+		params := DefaultObserverParams()
+		params.LLMRawTextEnabled = true
+		o := p.NewObserver(&params)
+		node := frames.NewFlowNodeEnteredFrame("book")
+		node.PreviousNode, node.Function, node.NodeMetadata = "greet", "begin", map[string]any{"step": 2}
+		pushAll(o, "x", frames.NewLLMTextFrame("hi"), node)
+		msgs := down.messages(t)
+		if _, ok := findType(msgs, TypeLLMRawText); ok != c.wantRaw {
+			t.Fatalf("client %q: llm-raw-text sent=%v, want %v", c.version, ok, c.wantRaw)
+		}
+		m, ok := findType(msgs, TypeFlowNodeEntered)
+		if ok != c.wantNode {
+			t.Fatalf("client %q: flow-node-entered sent=%v, want %v", c.version, ok, c.wantNode)
+		}
+		if ok {
+			if m.Data["node"] != "book" || m.Data["previous_node"] != "greet" || m.Data["function"] != "begin" || m.Data["metadata"].(map[string]any)["step"] != float64(2) {
+				t.Fatalf("flow-node-entered data = %v", m.Data)
+			}
+			if _, has := m.Data["parent"]; has {
+				t.Fatalf("empty parent sent: %v", m.Data)
+			}
+		}
+	}
+}
+
+func TestMalformedRawAudioAnsweredWithErrorResponse(t *testing.T) {
+	cases := []struct {
+		name string
+		typ  string
+		data map[string]any
+	}{
+		{"missing sample rate", "raw-audio", map[string]any{"base64Audio": "AAECAw==", "numChannels": 1.0}},
+		{"missing audio", "raw-audio", map[string]any{"sampleRate": 16000.0, "numChannels": 1.0}},
+		{"not base64", "raw-audio", map[string]any{"base64Audio": "!!", "sampleRate": 16000.0, "numChannels": 1.0}},
+		{"missing batch", "raw-audio-batch", map[string]any{"base64Audio": "AAECAw==", "sampleRate": 16000.0, "numChannels": 1.0}},
+		{"bad chunk in batch", "raw-audio-batch", map[string]any{"base64AudioBatch": []any{"AAECAw==", "!!", "BAUGBw=="}, "sampleRate": 16000.0, "numChannels": 1.0}},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			p, down, _ := newRTVI(t, Params{})
+			client(t, p, c.typ, "a1", c.data)
+			m, ok := findType(down.messages(t), TypeErrorResponse)
+			if !ok || m.ID == nil || *m.ID != "a1" {
+				t.Fatalf("no error-response: %v", types(down.messages(t)))
+			}
+			for _, f := range down.frames() {
+				if _, ok := f.(*frames.AudioFrame); ok {
+					t.Fatal("audio pushed from a malformed message")
+				}
+			}
+		})
+	}
+	p, down, _ := newRTVI(t, Params{})
+	client(t, p, "raw-audio-batch", "b1", map[string]any{"base64AudioBatch": []any{"AAECAw==", "BAUGBw=="}, "sampleRate": 16000.0, "numChannels": 1.0})
+	if fs := down.frames(); len(fs) != 2 {
+		t.Fatalf("batch frames = %v", fs)
+	}
+}
+
+func TestObserverKeepsItsOwnParams(t *testing.T) {
+	p, _, _ := newRTVI(t, Params{})
+	params := DefaultObserverParams()
+	o := p.NewObserver(&params)
+	cfg := NewConfigureObserverFrame()
+	on := true
+	cfg.VADUserSpeakingEnabled, cfg.BotLLMMarkerEnabled = &on, &on
+	cfg.FunctionCallReportLevel = map[string]FunctionCallReportLevel{"*": FunctionCallReportFull}
+	pushAll(o, "x", cfg)
+	if !o.params.VADUserSpeakingEnabled || !o.params.BotLLMMarkerEnabled {
+		t.Fatal("configure frame not applied")
+	}
+	other := p.NewObserver(&params)
+	if params.VADUserSpeakingEnabled || params.BotLLMMarkerEnabled || params.FunctionCallReportLevel["*"] != FunctionCallReportNone ||
+		other.params.VADUserSpeakingEnabled || other.params.FunctionCallReportLevel["*"] != FunctionCallReportNone {
+		t.Fatalf("configure frame leaked into shared params: %+v", params)
+	}
+}
+
+func TestObserverReportsBroadcastVADOnce(t *testing.T) {
+	p, down, _ := newRTVI(t, Params{})
+	params := DefaultObserverParams()
+	params.VADUserSpeakingEnabled = true
+	o := p.NewObserver(&params)
+	down1, up1 := frames.NewVADUserStartedSpeakingFrame(0.2), frames.NewVADUserStartedSpeakingFrame(0.2)
+	down1.SetBroadcastSiblingID("up")
+	up1.SetBroadcastSiblingID("down")
+	pushAll(o, "agg", down1)
+	o.OnPushFrame(pipeline.PushFrameEvent{ProcessorName: "agg", Frame: up1, Direction: frames.Upstream, Timestamp: time.Now()})
+	if n := countType(down.messages(t), TypeVADUserStartedSpeaking); n != 1 {
+		t.Fatalf("vad-user-started-speaking sent %d times", n)
+	}
+}

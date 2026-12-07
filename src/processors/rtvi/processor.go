@@ -64,7 +64,7 @@ func (p *Processor) ClientVersion() [3]int {
 }
 
 func (p *Processor) clientAtLeast(major, minor, patch int) bool {
-	return p.clientVersion.Load() >= packVersion([3]int{major, minor, patch})
+	return !p.clientReady.Load() || p.clientVersion.Load() >= packVersion([3]int{major, minor, patch})
 }
 
 func (p *Processor) isLegacyClient() bool {
@@ -271,7 +271,7 @@ func (p *Processor) handleMessage(ctx context.Context, env clientEnvelope) {
 	case "send-file":
 		err = p.handleSendFile(ctx, env)
 	case "raw-audio", "raw-audio-batch":
-		p.handleAudio(env)
+		err = p.handleAudio(env)
 	case "dtmf":
 		err = p.handleDTMF(env)
 	default:
@@ -482,33 +482,41 @@ func (p *Processor) fileFrame(src string, typ frames.FileSourceType, name, forma
 	return f
 }
 
-func (p *Processor) handleAudio(env clientEnvelope) {
+func (p *Processor) handleAudio(env clientEnvelope) error {
 	rate, _ := env.Data["sampleRate"].(float64)
 	channels, _ := env.Data["numChannels"].(float64)
 	if rate <= 0 || channels <= 0 {
-		p.log.Error("error processing audio buffer: missing sampleRate or numChannels")
-		return
+		return fmt.Errorf("%s requires sampleRate and numChannels", env.Type)
 	}
 	var batch []any
-	if b, ok := env.Data["base64AudioBatch"].([]any); ok && len(b) > 0 {
+	if env.Type == "raw-audio" {
+		batch = []any{env.Data["base64Audio"]}
+	} else if b, ok := env.Data["base64AudioBatch"].([]any); ok {
 		batch = b
 	} else {
-		batch = []any{env.Data["base64Audio"]}
+		return errors.New("raw-audio-batch requires field 'base64AudioBatch'")
 	}
-	for _, item := range batch {
-		s, _ := item.(string)
-		if s == "" {
-			continue
+	chunks := make([][]byte, 0, len(batch))
+	for i, item := range batch {
+		s, ok := item.(string)
+		if !ok {
+			return fmt.Errorf("%s audio chunk %d is not a base64 string", env.Type, i)
 		}
 		pcm, err := base64.StdEncoding.DecodeString(s)
 		if err != nil {
-			p.log.Error("error processing audio buffer: %v", err)
-			return
+			return fmt.Errorf("%s audio chunk %d: %w", env.Type, i, err)
+		}
+		chunks = append(chunks, pcm)
+	}
+	for _, pcm := range chunks {
+		if len(pcm) == 0 {
+			continue
 		}
 		f := frames.NewAudioFrame(pcm, int(rate), int(channels))
 		f.SetMetadata("codec", "linear16")
 		_ = p.PushFrame(f, frames.Downstream)
 	}
+	return nil
 }
 
 func (p *Processor) handleDTMF(env clientEnvelope) error {

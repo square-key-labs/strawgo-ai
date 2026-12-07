@@ -3,7 +3,7 @@ package rtvi
 import "time"
 
 const (
-	ProtocolVersion      = "2.3.0"
+	ProtocolVersion      = "2.4.0"
 	LegacySupportedMajor = 1
 	MessageLabel         = "rtvi-ai"
 )
@@ -44,6 +44,7 @@ const (
 	TypeLLMFunctionCallStopped    = "llm-function-call-stopped"
 	TypeUserAudioLevel            = "user-audio-level"
 	TypeBotAudioLevel             = "bot-audio-level"
+	TypeFlowNodeEntered           = "flow-node-entered"
 )
 
 type Message struct {
@@ -192,6 +193,15 @@ type FunctionCallStoppedData struct {
 	Cancelled    bool    `json:"cancelled"`
 	FunctionName *string `json:"function_name,omitempty"`
 	Result       any     `json:"result,omitempty"`
+}
+
+type FlowNodeEnteredData struct {
+	Node             string         `json:"node"`
+	PreviousNode     string         `json:"previous_node,omitempty"`
+	Function         string         `json:"function,omitempty"`
+	Metadata         map[string]any `json:"metadata,omitempty"`
+	FunctionMetadata map[string]any `json:"function_metadata,omitempty"`
+	Parent           string         `json:"parent,omitempty"`
 }
 
 type AudioLevelData struct {

@@ -95,6 +95,7 @@ func escalate(ctx context.Context, m *flows.Manager) error {
 | `ContextStrategy` | `ContextStrategy` | `Append` | Default for nodes that do not set their own. |
 | `GlobalFunctions` | `[]Function` | none | Functions available in every node. Names must be unique. |
 | `Actions` | `map[string]ActionHandler` | none | Handlers for `Custom` actions, by type. |
+| `OnNodeEntered` | `func(m *Manager, entered NodeEntered)` | none | Called each time the flow enters a node, including the first node and a node it enters again, before the bot responds there. It runs on the manager's worker, so keep it fast. |
 
 `NewManager` returns an error for a missing required field, an invalid strategy, a global function without a name or without a handler and `Next`, a duplicate global name, or a processor already bound to another manager.
 
@@ -136,8 +137,22 @@ Errors: `ErrNotInitialized`, `ErrAlreadyInitialized`, `ErrClosed`.
 3. `PreActions` run.
 4. The node's functions plus the global functions are registered on the LLM; functions from the previous node that are gone are unregistered.
 5. The manager queues: an `LLMUpdateSettingsFrame` with `RoleMessage` as the system instruction (reaching inactive services too), then an `LLMMessagesAppendFrame` (strategy `Append`) or `LLMMessagesUpdateFrame` (`Reset`, `ResetWithSummary`) with `RoleMessages`, any summary, and `TaskMessages`, then an `LLMSetToolsFrame`. These frames survive interruptions.
-6. Unless `WaitForUser` is set, an `LLMRunFrame` makes the bot respond now.
-7. `PostActions` run now, or, with `WaitForUser`, after the bot next stops speaking.
+6. `OnNodeEntered` is called, and a `frames.FlowNodeEnteredFrame` is queued. An RTVI observer sends it to the client as `flow-node-entered`.
+7. Unless `WaitForUser` is set, an `LLMRunFrame` makes the bot respond now.
+8. `PostActions` run now, or, with `WaitForUser`, after the bot next stops speaking.
+
+### NodeEntered
+
+| Field | Type | Meaning |
+| --- | --- | --- |
+| `Node` | `string` | The node entered. A node of a subflow is named `<parent>.<node>`. |
+| `PreviousNode` | `string` | The node the flow left; empty for the first node. |
+| `Function` | `string` | The function whose call moved the flow here; empty when the node was set with `Initialize` or `SetNode`. |
+| `Metadata` | `map[string]any` | The entered node's `Metadata`. |
+| `FunctionMetadata` | `map[string]any` | The `Metadata` of `Function`. |
+| `Parent` | `string` | For a node of a subflow, the node that runs the subflow. |
+
+`FlowNodeEnteredFrame` carries the same fields (`NodeMetadata` for `Metadata`). Metadata that does not encode as JSON is left out of the frame, with a warning; `OnNodeEntered` still receives it. Node names, function names and metadata reach the RTVI client, so keep anything the end user should not see out of them.
 
 ## Node
 
@@ -152,6 +167,7 @@ Errors: `ErrNotInitialized`, `ErrAlreadyInitialized`, `ErrClosed`.
 | `PostActions` | `[]Action` | none | Run after them. |
 | `ContextStrategy` | `*ContextStrategy` | the manager's | Override for this node. |
 | `WaitForUser` | `bool` | false | Do not run the LLM on entry; wait for the user to speak. |
+| `Metadata` | `map[string]any` | none | The application's own data. Flows never acts on it and never sends it to the LLM; it goes to `OnNodeEntered` and the RTVI client. |
 
 `NoResponse` is a sentinel node: return it from a handler to end the call's function round without a transition and without running the LLM.
 
@@ -181,6 +197,7 @@ func welcomeNode() *flows.Node {
 | `Next` | `*Node` | none | Node to move to when the handler returns no node (or when there is no handler). |
 | `CancelOnInterruption` | `bool` | false | Cancel the handler's `ctx` if the user interrupts. |
 | `Timeout` | `time.Duration` | 0 (the LLM service's timeout) | Handler timeout. |
+| `Metadata` | `map[string]any` | none | The application's own data, given as `FunctionMetadata` when a call of this function enters a node. Never sent to the LLM. |
 
 ```text
 type Handler func(ctx context.Context, args Args, m *Manager) (result any, next *Node, err error)
@@ -349,7 +366,11 @@ func (c *FlowConfig) Build(reg Registry) (*Flow, error)
 | --- | --- | --- | --- |
 | `initial_node` | `FlowConfig.InitialNode` | string | Required. |
 | `nodes` | `FlowConfig.Nodes` | object of `NodeConfig` | Node definitions by name. |
-| `global_functions` | `FlowConfig.GlobalFunctions` | array of `FunctionConfig` | Functions in every node. |
+| `global_functions` | `FlowConfig.GlobalFunctions` | array of `FunctionConfig` | Functions in every node, including the nodes of subflows. |
+| `flows` | `FlowConfig.Flows` | object of `Subflow` | Subflows by id, each with `initial_node` and `nodes`. See below. |
+| `flow` | `NodeConfig.Flow` | string | The subflow this node runs. Such a node takes only `flow`, `return_to` and `metadata`. |
+| `return_to` | `NodeConfig.ReturnTo` | string | Where the subflow's `return` leads. Required when the subflow returns. |
+| `metadata` | `NodeConfig.Metadata`, `FunctionConfig.Metadata` | object | As `Node.Metadata` and `Function.Metadata`. |
 | `role_message` | `NodeConfig.RoleMessage` | string | As `Node.RoleMessage`. |
 | `task_messages` | `NodeConfig.TaskMessages` | array of `{role, content}` | Roles `system`, `developer`, `user`, `assistant`. |
 | `functions` | `NodeConfig.Functions` | array | Node functions. |
@@ -370,6 +391,39 @@ func (c *FlowConfig) Build(reg Registry) (*Flow, error)
 | any other key | `ActionConfig.Params` | any | Passed to the action handler in `Custom.Params`. |
 
 `Transition` has `Node`, `Field`, `Cases`, `Default`; it marshals to a string when `Field` is empty.
+
+### Subflows
+
+A set of nodes used from several places is written once under `flows`, and a node runs it by naming it as its `flow`:
+
+```json
+{
+  "initial_node": "verify_caller",
+  "flows": {
+    "verification": {
+      "initial_node": "check",
+      "nodes": {
+        "check": {
+          "task_messages": [{"role": "developer", "content": "Ask for the caller's date of birth."}],
+          "functions": [{"name": "verified", "description": "The caller is verified", "transition_only": true, "transition_to": "return"}]
+        }
+      }
+    }
+  },
+  "nodes": {
+    "verify_caller": {"flow": "verification", "return_to": "book"},
+    "book": {"task_messages": [{"role": "developer", "content": "Book the appointment."}]}
+  }
+}
+```
+
+- Entering a node that runs a subflow enters the subflow's `initial_node`.
+- Inside a subflow, `transition_to` names one of its own nodes, or `return` (`flows.Return`), which leads to the running node's `return_to`.
+- `Build` copies a subflow's nodes once for each node that runs it, named `<node>.<subflow node>` (`verify_caller.check` above). That is the name `CurrentNode` reports; `NodeEntered.Parent` is the running node.
+- `flow.Node("verify_caller")` returns the subflow's first node.
+- A config with subflows cannot have a `.` in a node name, a subflow cannot have a node named `return`, a subflow's nodes cannot run subflows, and every subflow must be run by some node.
+
+Strawgo loads flow configs from JSON only, so there is no `!include`.
 
 This loads a flow from a file and maps the JSON handler names to Go functions:
 
