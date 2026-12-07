@@ -113,7 +113,7 @@ The [provider and component status table](docs/providers/README.md) is the singl
 
 | Category | What exists | Status summary | Details |
 | --- | --- | --- | --- |
-| LLM | OpenAI (Chat Completions and Responses), Anthropic, Gemini, Vertex AI, AWS Bedrock, Groq, Ollama, Azure OpenAI and many OpenAI-compatible vendors | mixed: some mock-tested, Vertex and Bedrock unit-tested, most OpenAI-compatible vendors untested | [LLM providers](docs/providers/README.md#llm) |
+| LLM | OpenAI (Chat Completions and Responses), Anthropic, Gemini, Vertex AI, AWS Bedrock, Groq, Ollama, Azure OpenAI, Deepgram and many OpenAI-compatible vendors | mixed: some mock-tested, Vertex and Bedrock unit-tested, most OpenAI-compatible vendors untested | [LLM providers](docs/providers/README.md#llm) |
 | STT | Deepgram (incl. Flux), AssemblyAI, Azure, OpenAI, Whisper, Groq, ElevenLabs, Cartesia, Google, AWS Transcribe, Gladia, Soniox, Sarvam, fal | mixed; Speechmatics not available | [STT providers](docs/providers/README.md#stt) |
 | TTS | Cartesia, ElevenLabs, Deepgram (incl. Flux over HTTP), Azure, Google, OpenAI (Realtime; Speech API deprecated), Groq, AWS Polly, Rime, Neuphonic, Inworld, Sarvam, Plivo, Zoom AI, Async, Fish, Resemble, Speechify, MiniMax, Piper, XTTS | mixed: a few mock-tested, most untested | [TTS providers](docs/providers/README.md#tts) |
 | Speech-to-speech | OpenAI Realtime, Gemini Live | mock-tested; AWS Nova Sonic not available | [Speech-to-speech](docs/providers/README.md#speech-to-speech) |

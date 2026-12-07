@@ -134,7 +134,7 @@ How it works:
 | `TranscriptionModel` | `string` | `gpt-realtime-whisper` | Model used to transcribe the caller. |
 | `TranscriptionLanguage` | `string` | unset | ISO-639-1 code of the caller's language. |
 | `TranscriptionPrompt` | `string` | unset | Hint text for transcription. Not sent with `gpt-realtime-whisper`, which does not accept it. |
-| `TurnDetection` | `*openai_realtime.TurnDetection` | unset (the server's default, `server_vad`) | `Type` is `TurnDetectionServerVAD` (with `Threshold`, `PrefixPaddingMs`, `SilenceDurationMs`) or `TurnDetectionSemanticVAD` (with `Eagerness`, `CreateResponse`, `InterruptResponse`). Zero and nil values are left out. |
+| `TurnDetection` | `*openai_realtime.TurnDetection` | unset (the server's default, `server_vad`) | `Type` is `TurnDetectionServerVAD` (with `Threshold`, `PrefixPaddingMs`, `SilenceDurationMs`, and `IdleTimeoutMs`: how long the user may stay silent after the reply's audio before the model prompts them) or `TurnDetectionSemanticVAD` (with `Eagerness`, `CreateResponse`, `InterruptResponse`). Zero and nil values are left out. |
 | `DisableServerVAD` | `bool` | false | Sends `turn_detection: null` and overrides `TurnDetection`. The pipeline's `UserStoppedSpeakingFrame` then commits the audio buffer and asks for a response. |
 | `NoiseReduction` | `string` | unset | `near_field` or `far_field`. |
 | `ReasoningEffort` | `string` | unset | `minimal`, `low`, `medium`, `high` or `xhigh`. Only sent when the model name contains `gpt-realtime-2`; other models reject it. |
@@ -153,7 +153,7 @@ What it handles at runtime:
 | `LLMUpdateSettingsFrame` | Only `SystemInstruction` is applied; it is sent in a `session.update`. |
 | `LLMSetToolsFrame` | New tools are sent in a `session.update`. |
 | `LLMSetToolChoiceFrame` | New tool choice is sent in a `session.update`. |
-| `LLMMessagesAppendFrame` | Messages are added as conversation items; `RunLLM` asks for a response. |
+| `LLMMessagesAppendFrame` | Once the conversation is set up, messages are added as conversation items in their own role; before that they are left to the context. The reply comes when the context returns upstream from the assistant aggregator, which waits for the bot and the user to stop talking. |
 | `InterruptionFrame` | The current response is cancelled and pending interruptible function calls are cancelled. |
 
 ## Gemini Live
@@ -197,7 +197,7 @@ What it handles at runtime:
 | --- | --- |
 | `LLMUpdateSettingsFrame` | Only `SystemInstruction` is applied, through `UpdateSystemInstruction`. |
 | `LLMSetToolsFrame` | Tools are replaced and the session reconnects. |
-| `LLMMessagesAppendFrame` | Messages are sent as client content; `RunLLM` asks for a turn. |
+| `LLMMessagesAppendFrame` | After the first context, each message's text is sent as user client content without completing the turn; before it, nothing is sent. The turn completes when the context returns upstream from the assistant aggregator. Without context aggregators, start a conversation with an `LLMContextFrame`. |
 | `InterruptionFrame` | Output stops and interruptible function calls are cancelled. |
 
 ## Change instructions during a call

@@ -118,7 +118,7 @@ func runCall(ctx context.Context, s *transports.Session, tools *mcp.Client) erro
 What happens:
 
 1. `mcp.New` checks the parameters. `Start` connects and opens the MCP session; you can skip it, because `Tools` and `RegisterTools` connect on first use.
-2. On each call, `RegisterTools` lists the server's tools, converts each input schema into an `llm.FunctionSchema`, registers a handler for each on the LLM service, and returns the schemas.
+2. On each call, `RegisterTools` lists the server's tools, converts each input schema into an `llm.FunctionSchema` (inlining every `#/$defs/...` reference, since only the properties reach the model; where a definition refers to itself, any value is accepted there and a warning is logged), registers a handler for each on the LLM service, and returns the schemas.
 3. `conversation.SetTools(schemas)` shows the tools to the model.
 4. When the model calls a tool, the handler forwards the arguments to the server and returns its result to the model.
 
@@ -174,7 +174,7 @@ tools, err := mcp.New(params, mcp.WithOutputFilter("get_forecast", func(result a
 }))
 ```
 
-If the filter returns an error, it is logged and the model receives the fallback text `Sorry, could not call the mcp tool`. The same fallback is used when a tool returns nothing.
+Whatever the filter returns, including an empty string or nil, goes to the model as it is. If the filter returns an error, it is logged and the model receives the fallback text `Sorry, could not call the mcp tool`. The same fallback is used when a tool without a filter returns nothing. The filter is not run when the server reports a tool error.
 
 ## Timeouts and errors
 

@@ -7,7 +7,7 @@ import (
 
 const (
 	DefaultBaseURL = "https://api.sambanova.ai/v1"
-	DefaultModel   = "Meta-Llama-3.3-70B-Instruct"
+	DefaultModel   = "gemma-4-31B-it"
 )
 
 type LLMConfig = openaicompat.ServiceConfig
