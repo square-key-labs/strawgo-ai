@@ -97,6 +97,13 @@ func TestToMono(t *testing.T) {
 	eq(t, ToMono(nil, le(4, 5), 1), 4, 5)
 }
 
+func TestRepeatChannels(t *testing.T) {
+	eq(t, RepeatChannels(nil, le(100, -200), 2), 100, 100, -200, -200)
+	eq(t, RepeatChannels(nil, le(7), 3), 7, 7, 7)
+	eq(t, RepeatChannels(nil, append(le(4, 5), 9), 1), 4, 5)
+	eq(t, ToMono(nil, RepeatChannels(nil, le(3, -3), 2), 2), 3, -3)
+}
+
 func TestScale(t *testing.T) {
 	eq(t, Scale(nil, le(100, -100, 20000), 2), 200, -200, 32767)
 	eq(t, Scale(nil, le(3, -3), 0.5), 2, -2)

@@ -85,7 +85,10 @@ type Locale struct {
 	TimeQuarters map[int]string
 	TimeHalves   map[int]string
 
-	Units map[string]Unit
+	Units        map[string]Unit
+	PerUnits     map[string]string
+	Degree       Unit
+	DegreeScales map[rune]string
 
 	PhonePatterns []PhonePattern
 	CodeKeywords  []string
@@ -139,33 +142,52 @@ var englishMonths = [12]string{"January", "February", "March", "April", "May", "
 	"July", "August", "September", "October", "November", "December"}
 
 var englishUnits = map[string]Unit{
-	"km":  {"kilometer", "kilometers"},
-	"m":   {"meter", "meters"},
-	"cm":  {"centimeter", "centimeters"},
-	"mm":  {"millimeter", "millimeters"},
-	"mi":  {"mile", "miles"},
-	"ft":  {"foot", "feet"},
-	"in":  {"inch", "inches"},
-	"yd":  {"yard", "yards"},
-	"kg":  {"kilogram", "kilograms"},
-	"g":   {"gram", "grams"},
-	"mg":  {"milligram", "milligrams"},
-	"lb":  {"pound", "pounds"},
-	"oz":  {"ounce", "ounces"},
-	"l":   {"liter", "liters"},
-	"ml":  {"milliliter", "milliliters"},
-	"mph": {"mile per hour", "miles per hour"},
-	"kph": {"kilometer per hour", "kilometers per hour"},
-	"kmh": {"kilometer per hour", "kilometers per hour"},
-	"gb":  {"gigabyte", "gigabytes"},
-	"mb":  {"megabyte", "megabytes"},
-	"kb":  {"kilobyte", "kilobytes"},
-	"tb":  {"terabyte", "terabytes"},
-	"hz":  {"hertz", "hertz"},
-	"khz": {"kilohertz", "kilohertz"},
-	"mhz": {"megahertz", "megahertz"},
-	"ghz": {"gigahertz", "gigahertz"},
+	"km":   {"kilometer", "kilometers"},
+	"m":    {"meter", "meters"},
+	"cm":   {"centimeter", "centimeters"},
+	"mm":   {"millimeter", "millimeters"},
+	"mi":   {"mile", "miles"},
+	"ft":   {"foot", "feet"},
+	"in":   {"inch", "inches"},
+	"yd":   {"yard", "yards"},
+	"kg":   {"kilogram", "kilograms"},
+	"g":    {"gram", "grams"},
+	"mg":   {"milligram", "milligrams"},
+	"lb":   {"pound", "pounds"},
+	"oz":   {"ounce", "ounces"},
+	"l":    {"liter", "liters"},
+	"ml":   {"milliliter", "milliliters"},
+	"mph":  {"mile per hour", "miles per hour"},
+	"kph":  {"kilometer per hour", "kilometers per hour"},
+	"kmh":  {"kilometer per hour", "kilometers per hour"},
+	"gb":   {"gigabyte", "gigabytes"},
+	"mb":   {"megabyte", "megabytes"},
+	"kb":   {"kilobyte", "kilobytes"},
+	"tb":   {"terabyte", "terabytes"},
+	"hz":   {"hertz", "hertz"},
+	"khz":  {"kilohertz", "kilohertz"},
+	"mhz":  {"megahertz", "megahertz"},
+	"ghz":  {"gigahertz", "gigahertz"},
+	"kms":  {"kilometer", "kilometers"},
+	"kgs":  {"kilogram", "kilograms"},
+	"lbs":  {"pound", "pounds"},
+	"hr":   {"hour", "hours"},
+	"hrs":  {"hour", "hours"},
+	"min":  {"minute", "minutes"},
+	"mins": {"minute", "minutes"},
+	"sec":  {"second", "seconds"},
+	"secs": {"second", "seconds"},
 }
+
+var englishPerUnits = map[string]string{
+	"h": "per hour", "hr": "per hour", "hour": "per hour",
+	"s": "per second", "sec": "per second", "second": "per second",
+	"min": "per minute", "minute": "per minute",
+}
+
+var englishDegree = Unit{"degree", "degrees"}
+
+var englishDegreeScales = map[rune]string{'c': "Celsius", 'f': "Fahrenheit"}
 
 var englishCurrencies = []Currency{
 	{Symbols: []string{"$"}, Singular: "dollar", Plural: "dollars", MinorSingular: "cent", MinorPlural: "cents"},
@@ -268,6 +290,9 @@ var EnUS = &Locale{
 	AM:                 "A M",
 	PM:                 "P M",
 	Units:              englishUnits,
+	PerUnits:           englishPerUnits,
+	Degree:             englishDegree,
+	DegreeScales:       englishDegreeScales,
 	PhonePatterns:      []PhonePattern{usPhone, groupedDigits},
 	CodeKeywords:       englishCodeKeywords,
 	CodeFillers:        englishCodeFillers,
@@ -306,6 +331,9 @@ var EnIN = &Locale{
 	AM:                 "A M",
 	PM:                 "P M",
 	Units:              englishUnits,
+	PerUnits:           englishPerUnits,
+	Degree:             englishDegree,
+	DegreeScales:       englishDegreeScales,
 	PhonePatterns:      append(append([]PhonePattern{}, indianPhones...), usPhone, groupedDigits),
 	CodeKeywords:       englishCodeKeywords,
 	CodeFillers:        englishCodeFillers,

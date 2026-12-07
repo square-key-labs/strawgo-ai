@@ -252,6 +252,23 @@ func TestStereoInputDownmixed(t *testing.T) {
 	}
 }
 
+func TestStereoBotAudioDownmixedBeforeResampling(t *testing.T) {
+	r := &recorder{}
+	p := New(Config{AutoStartRecording: true}, r.handlers())
+	send(t, p, startFrame(16000))
+	stereo := make([]byte, 0, 480*4)
+	for i := 0; i < 480; i++ {
+		stereo = binary.LittleEndian.AppendUint16(stereo, uint16(int16(1000)))
+		stereo = binary.LittleEndian.AppendUint16(stereo, uint16(int16(3000)))
+	}
+	send(t, p, frames.NewTTSAudioFrame(stereo, 24000, 2))
+	send(t, p, frames.NewEndFrame())
+	b := r.tracks[0].bot
+	if len(b) < 600 || len(b) > 680 {
+		t.Fatalf("bot track = %d bytes, want ~640 for 480 frames at 24 kHz into 16 kHz", len(b))
+	}
+}
+
 func TestMemoryBoundedByMaxBufferSize(t *testing.T) {
 	r := &recorder{}
 	p := New(Config{MaxBufferSize: 8000, AutoStartRecording: true}, r.handlers())

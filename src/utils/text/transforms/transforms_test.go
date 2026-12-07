@@ -287,6 +287,22 @@ func TestPronunciations(t *testing.T) {
 	})
 }
 
+func TestPronunciationsMatchUnicodeCaseVariants(t *testing.T) {
+	tr, _ := Pronunciations(map[string]string{"iris": "aɪrɪs", "sun": "sʌn", "kelvin": "kɛlvɪn"}, func(word, ipa string) (string, bool) {
+		return "<" + ipa + ">" + word + "</" + ipa + ">", true
+	})
+	run(t, "unicode case", tr, []tcase{
+		{"iris", "<aɪrɪs>iris</aɪrɪs>"},
+		{"IRIS", "<aɪrɪs>IRIS</aɪrɪs>"},
+		{"İris", "<aɪrɪs>İris</aɪrɪs>"},
+		{"ıris", "<aɪrɪs>ıris</aɪrɪs>"},
+		{"sun", "<sʌn>sun</sʌn>"},
+		{"ſun", "<sʌn>ſun</sʌn>"},
+		{"Kelvin", "<kɛlvɪn>Kelvin</kɛlvɪn>"},
+		{"Kelvin", "<kɛlvɪn>Kelvin</kɛlvɪn>"},
+	})
+}
+
 func TestUnchangedText(t *testing.T) {
 	for _, loc := range []*Locale{EnUS, EnIN, HiIN} {
 		o := DefaultVoiceFormatterOptions(loc)
@@ -417,7 +433,7 @@ func TestReviewSentences(t *testing.T) {
 		want    string
 	}{
 		{EnUS, false, "Your total is $1,234.56 today.", "Your total is one thousand, two hundred and thirty-four dollars and fifty-six cents today."},
-		{EnUS, false, "That costs $5 or $5.5 or $0.99 or $1.005.", "That costs five dollars or five dollars and fifty cents or zero dollars and ninety-nine cents or one dollar."},
+		{EnUS, false, "That costs $5 or $5.5 or $0.99 or $1.005.", "That costs five dollars or five dollars and fifty cents or zero dollars and ninety-nine cents or one point zero zero five dollars."},
 		{EnUS, false, "We raised $5 million and $2.5M and $3k.", "We raised five million dollars and two point five million dollars and three thousand dollars."},
 		{EnUS, false, "The price dropped by -5% to 12.50% and 0.5%.", "The price dropped by minus five percent to twelve point five percent and zero point five percent."},
 		{EnUS, false, "Between 10-12 people at 10:30 AM, or 10:05 PM.", "Between 10-12 people at ten thirty A M, or ten oh five P M."},
@@ -457,7 +473,7 @@ func TestReviewSentences(t *testing.T) {
 		{EnUS, false, "Salary between 80000 90000 rupees, range ₹10-12 lakh.", "Salary between 80000 90000 rupees, range ten to twelve lakh rupees."},
 		{EnUS, false, "Aadhaar 9123 4567 8901 and PAN number ABCDE1234F.", "Aadhaar 9 1 2 3 4 5 6 7 8 9 0 1 and P A N number A B C D E 1 2 3 4 F."},
 		{EnUS, true, "Your total is $1,234.56 today.", "Your total is one thousand, two hundred and thirty-four dollars and fifty-six cents today."},
-		{EnUS, true, "That costs $5 or $5.5 or $0.99 or $1.005.", "That costs five dollars or five dollars and fifty cents or zero dollars and ninety-nine cents or one dollar."},
+		{EnUS, true, "That costs $5 or $5.5 or $0.99 or $1.005.", "That costs five dollars or five dollars and fifty cents or zero dollars and ninety-nine cents or one point zero zero five dollars."},
 		{EnUS, true, "We raised $5 million and $2.5M and $3k.", "We raised five million dollars and two point five million dollars and three thousand dollars."},
 		{EnUS, true, "The price dropped by -5% to 12.50% and 0.5%.", "The price dropped by minus five percent to twelve point five percent and zero point five percent."},
 		{EnUS, true, "The temperature is -5 degrees.", "The temperature is minus five degrees."},
@@ -492,7 +508,7 @@ func TestReviewSentences(t *testing.T) {
 		{EnUS, true, "Salary between 80000 90000 rupees, range ₹10-12 lakh.", "Salary between eighty thousand ninety thousand rupees, range ten to twelve lakh rupees."},
 		{EnUS, true, "Aadhaar 9123 4567 8901 and PAN number ABCDE1234F.", "Aadhaar 9 1 2 3 4 5 6 7 8 9 0 1 and P A N number A B C D E 1 2 3 4 F."},
 		{EnIN, false, "Your total is $1,234.56 today.", "Your total is one thousand two hundred and thirty-four dollars and fifty-six cents today."},
-		{EnIN, false, "That costs $5 or $5.5 or $0.99 or $1.005.", "That costs five dollars or five dollars and fifty cents or zero dollars and ninety-nine cents or one dollar."},
+		{EnIN, false, "That costs $5 or $5.5 or $0.99 or $1.005.", "That costs five dollars or five dollars and fifty cents or zero dollars and ninety-nine cents or one point zero zero five dollars."},
 		{EnIN, false, "We raised $5 million and $2.5M and $3k.", "We raised five million dollars and two point five million dollars and three thousand dollars."},
 		{EnIN, false, "The price dropped by -5% to 12.50% and 0.5%.", "The price dropped by minus five percent to twelve point five percent and zero point five percent."},
 		{EnIN, false, "Between 10-12 people at 10:30 AM, or 10:05 PM.", "Between 10-12 people at ten thirty A M, or ten oh five P M."},
@@ -532,7 +548,7 @@ func TestReviewSentences(t *testing.T) {
 		{EnIN, false, "Salary between 80000 90000 rupees, range ₹10-12 lakh.", "Salary between 80000 90000 rupees, range ten to twelve lakh rupees."},
 		{EnIN, false, "Aadhaar 9123 4567 8901 and PAN number ABCDE1234F.", "Aadhaar 9 1 2 3 4 5 6 7 8 9 0 1 and P A N number A B C D E 1 2 3 4 F."},
 		{EnIN, true, "Your total is $1,234.56 today.", "Your total is one thousand two hundred and thirty-four dollars and fifty-six cents today."},
-		{EnIN, true, "That costs $5 or $5.5 or $0.99 or $1.005.", "That costs five dollars or five dollars and fifty cents or zero dollars and ninety-nine cents or one dollar."},
+		{EnIN, true, "That costs $5 or $5.5 or $0.99 or $1.005.", "That costs five dollars or five dollars and fifty cents or zero dollars and ninety-nine cents or one point zero zero five dollars."},
 		{EnIN, true, "We raised $5 million and $2.5M and $3k.", "We raised five million dollars and two point five million dollars and three thousand dollars."},
 		{EnIN, true, "The price dropped by -5% to 12.50% and 0.5%.", "The price dropped by minus five percent to twelve point five percent and zero point five percent."},
 		{EnIN, true, "The temperature is -5 degrees.", "The temperature is minus five degrees."},
@@ -567,7 +583,7 @@ func TestReviewSentences(t *testing.T) {
 		{EnIN, true, "Salary between 80000 90000 rupees, range ₹10-12 lakh.", "Salary between eighty thousand ninety thousand rupees, range ten to twelve lakh rupees."},
 		{EnIN, true, "Aadhaar 9123 4567 8901 and PAN number ABCDE1234F.", "Aadhaar 9 1 2 3 4 5 6 7 8 9 0 1 and P A N number A B C D E 1 2 3 4 F."},
 		{HiIN, false, "Your total is $1,234.56 today.", "Your total is एक हज़ार दो सौ चौंतीस डॉलर और छप्पन सेंट today."},
-		{HiIN, false, "That costs $5 or $5.5 or $0.99 or $1.005.", "That costs पाँच डॉलर or पाँच डॉलर और पचास सेंट or निन्यानवे सेंट or एक डॉलर."},
+		{HiIN, false, "That costs $5 or $5.5 or $0.99 or $1.005.", "That costs पाँच डॉलर or पाँच डॉलर और पचास सेंट or निन्यानवे सेंट or एक दशमलव शून्य शून्य पाँच डॉलर."},
 		{HiIN, false, "We raised $5 million and $2.5M and $3k.", "We raised पाँच मिलियन डॉलर and दो दशमलव पाँच मिलियन डॉलर and तीन हज़ार डॉलर."},
 		{HiIN, false, "The price dropped by -5% to 12.50% and 0.5%.", "The price dropped by माइनस पाँच प्रतिशत to बारह दशमलव पाँच प्रतिशत and शून्य दशमलव पाँच प्रतिशत."},
 		{HiIN, false, "Between 10-12 people at 10:30 AM, or 10:05 PM.", "Between 10-12 people at सुबह साढ़े दस बजे, or रात दस बजकर पाँच मिनट."},
@@ -607,7 +623,7 @@ func TestReviewSentences(t *testing.T) {
 		{HiIN, false, "Salary between 80000 90000 rupees, range ₹10-12 lakh.", "Salary between 80000 90000 rupees, range दस से बारह लाख रुपये."},
 		{HiIN, false, "Aadhaar 9123 4567 8901 and PAN number ABCDE1234F.", "Aadhaar नौ एक दो तीन चार पाँच छह सात आठ नौ शून्य एक and P A N number A B C D E एक दो तीन चार F."},
 		{HiIN, true, "Your total is $1,234.56 today.", "Your total is एक हज़ार दो सौ चौंतीस डॉलर और छप्पन सेंट today."},
-		{HiIN, true, "That costs $5 or $5.5 or $0.99 or $1.005.", "That costs पाँच डॉलर or पाँच डॉलर और पचास सेंट or निन्यानवे सेंट or एक डॉलर."},
+		{HiIN, true, "That costs $5 or $5.5 or $0.99 or $1.005.", "That costs पाँच डॉलर or पाँच डॉलर और पचास सेंट or निन्यानवे सेंट or एक दशमलव शून्य शून्य पाँच डॉलर."},
 		{HiIN, true, "We raised $5 million and $2.5M and $3k.", "We raised पाँच मिलियन डॉलर and दो दशमलव पाँच मिलियन डॉलर and तीन हज़ार डॉलर."},
 		{HiIN, true, "The price dropped by -5% to 12.50% and 0.5%.", "The price dropped by माइनस पाँच प्रतिशत to बारह दशमलव पाँच प्रतिशत and शून्य दशमलव पाँच प्रतिशत."},
 		{HiIN, true, "The temperature is -5 degrees.", "The temperature is माइनस पाँच degrees."},
@@ -802,4 +818,372 @@ func TestOuterChainKeepsFormatterHoldBack(t *testing.T) {
 	if got := outer.Filter("500 only."); got != "500 only." {
 		t.Fatalf("held text survived Reset: %q", got)
 	}
+}
+
+func TestPercentageRangesMinusAndZeros(t *testing.T) {
+	run(t, "en-US", ExpandPercentages(EnUS), []tcase{
+		{"a 5-10% rise", "a 5 to ten percent rise"},
+		{"a 5–10% rise", "a 5 to ten percent rise"},
+		{"2.5 - 3% fees", "2.5 to three percent fees"},
+		{"5%-10%", "five percent to ten percent"},
+		{"Q3-5%", "Q3-five percent"},
+		{"+/-5%", "+/-five percent"},
+		{"1-2-3%", "1-2-three percent"},
+		{"2025-2026", "2025-2026"},
+		{"5-10 km", "5-10 km"},
+		{"5% -2%", "five percent minus two percent"},
+		{"down -5% today", "down minus five percent today"},
+		{"(−2.5%)", "(minus two point five percent)"},
+		{"-5%", "minus five percent"},
+		{"1.10%", "one point one percent"},
+		{"1.0%", "one percent"},
+		{"0.25%", "zero point two five percent"},
+		{"a .5% fee", "a zero point five percent fee"},
+		{"up .25 %", "up zero point two five percent"},
+		{"-.5%", "minus zero point five percent"},
+	})
+	run(t, "en-US zeros", ExpandPercentagesReadingZeros(EnUS), []tcase{
+		{"5.0-10.50%", "5.0 to ten point five zero percent"},
+		{"-1.10%", "minus one point one zero percent"},
+		{"1.10%", "one point one zero percent"},
+		{"1.0%", "one point zero percent"},
+		{"0.25%", "zero point two five percent"},
+		{"50%", "fifty percent"},
+		{".50%", "zero point five zero percent"},
+	})
+	run(t, "en-IN", ExpandPercentages(EnIN), []tcase{
+		{"a 5-10% rise", "a 5 to ten percent rise"},
+		{"down -5% today", "down minus five percent today"},
+	})
+	run(t, "hi-IN", ExpandPercentages(HiIN), []tcase{
+		{"5-10% छूट", "5 से दस प्रतिशत छूट"},
+		{"−2.5% गिरावट", "माइनस दो दशमलव पाँच प्रतिशत गिरावट"},
+		{".5%", "शून्य दशमलव पाँच प्रतिशत"},
+	})
+}
+
+func TestUnitRatesDegreesRangesAndMinus(t *testing.T) {
+	run(t, "en-US", ExpandUnits(EnUS), []tcase{
+		{"It is 25°C today", "It is 25 degrees Celsius today"},
+		{"at 98.6°F", "at 98.6 degrees Fahrenheit"},
+		{"72 °F", "72 degrees Fahrenheit"},
+		{"1°C warmer", "1 degree Celsius warmer"},
+		{"a 90° turn", "a 90 degrees turn"},
+		{"1.0°C", "1.0 degrees Celsius"},
+		{"72 ° F", "72 degrees Fahrenheit"},
+		{"It is 25°c today", "It is 25 degrees Celsius today"},
+		{"at 72°f", "at 72 degrees Fahrenheit"},
+		{"72 °f", "72 degrees Fahrenheit"},
+		{"1°c warmer", "1 degree Celsius warmer"},
+		{"72 ° f", "72 degrees Fahrenheit"},
+		{"40°N", "40°N"},
+		{"25°celsius", "25°celsius"},
+		{"40°30′N", "40°30′N"},
+
+		{"a 5-10km run", "a 5 to 10 kilometers run"},
+		{"a 5–10km run", "a 5 to 10 kilometers run"},
+		{"20-25°C", "20 to 25 degrees Celsius"},
+		{"20–25°C", "20 to 25 degrees Celsius"},
+		{"2.5 - 3°C overnight", "2.5 to 3 degrees Celsius overnight"},
+		{"5 - 10 km", "5 to 10 kilometers"},
+		{"5km-10km", "5 kilometers to 10 kilometers"},
+		{"5°C-10°C", "5 degrees Celsius to 10 degrees Celsius"},
+		{"5-10 m/s", "5 to 10 meters per second"},
+
+		{"Q3-5km", "Q3-5 kilometers"},
+		{"1-2-3km", "1-2-3 kilometers"},
+		{"2025-2026", "2025-2026"},
+		{"5-10%", "5-10%"},
+		{"5-10 people", "5-10 people"},
+		{"5km -2km", "5 kilometers minus 2 kilometers"},
+		{"accurate to +/-0.5°C", "accurate to +/-0.5 degrees Celsius"},
+		{"+/-2km", "+/-2 kilometers"},
+		{"5km/-3km", "5 kilometers/-3 kilometers"},
+
+		{"-1°C", "minus 1 degree Celsius"},
+		{"-5°C", "minus 5 degrees Celsius"},
+		{"−5°C", "minus 5 degrees Celsius"},
+		{"down -5°C today", "down minus 5 degrees Celsius today"},
+		{"(-5°C)", "(minus 5 degrees Celsius)"},
+		{"-5km", "minus 5 kilometers"},
+		{"-5m", "minus 5 meters"},
+		{"-9.8 m/s", "minus 9.8 meters per second"},
+		{"-100 km/h", "minus 100 kilometers per hour"},
+		{"+/-0.5°C", "+/-0.5 degrees Celsius"},
+		{"-10–-5°C", "minus 10 to minus 5 degrees Celsius"},
+		{"−5–10°C", "minus 5 to 10 degrees Celsius"},
+		{"-5km–-2km", "minus 5 kilometers to minus 2 kilometers"},
+		{"10 - 5km", "10 to 5 kilometers"},
+		{"Distance - 5km left", "Distance - 5 kilometers left"},
+		{"COVID-19", "COVID-19"},
+
+		{"Limit is 100 km/h", "Limit is 100 kilometers per hour"},
+		{"at 50km/h", "at 50 kilometers per hour"},
+		{"1 km/h", "1 kilometer per hour"},
+		{"wind at 9.8 m/s", "wind at 9.8 meters per second"},
+		{"5m/s", "5 meters per second"},
+		{"100 KM/H", "100 kilometers per hour"},
+		{"80 km/hr", "80 kilometers per hour"},
+		{"80 km/hour", "80 kilometers per hour"},
+		{"30 ft/s", "30 feet per second"},
+		{"5m/sec", "5 meters per second"},
+		{"2 L/min", "2 liters per minute"},
+		{"100 MB/s", "100 megabytes per second"},
+		{"Limit is 100 km / h", "Limit is 100 kilometers per hour"},
+		{"at 50km / h", "at 50 kilometers per hour"},
+		{"80 km/ h", "80 kilometers per hour"},
+		{"80 km /h", "80 kilometers per hour"},
+		{"wind at 9.8 m / s", "wind at 9.8 meters per second"},
+		{"5 m / sec", "5 meters per second"},
+		{"2 L / min", "2 liters per minute"},
+		{"100 MB / s", "100 megabytes per second"},
+
+		{"It weighs 10 lbs", "It weighs 10 pounds"},
+		{"a 25lbs bag", "a 25 pounds bag"},
+		{"2.5 LBS", "2.5 pounds"},
+		{"1 lbs", "1 pound"},
+		{"10 lb", "10 pounds"},
+
+		{"only .1km left", "only 0.1 kilometers left"},
+		{".5 kg of flour", "0.5 kilograms of flour"},
+		{"-.5°C", "minus 0.5 degrees Celsius"},
+
+		{"The bag is 20 kgs", "The bag is 20 kilograms"},
+		{"It is 5kms away", "It is 5 kilometers away"},
+		{"Give me 5 mins", "Give me 5 minutes"},
+		{"Wait 30 secs", "Wait 30 seconds"},
+		{"5 hrs later", "5 hours later"},
+		{"in 30 sec", "in 30 seconds"},
+		{"in 5 min", "in 5 minutes"},
+		{"in 2 hr", "in 2 hours"},
+		{"at 5 km/h", "at 5 kilometers per hour"},
+		{"at 10 m/s", "at 10 meters per second"},
+		{"a 5-10kgs bag", "a 5 to 10 kilograms bag"},
+		{"1 kgs left", "1 kilogram left"},
+		{"5 minor issues", "5 minor issues"},
+		{"3 seconds", "3 seconds"},
+		{"2 hours", "2 hours"},
+		{"1 in 5", "1 in 5"},
+		{"5 minimum", "5 minimum"},
+		{"7 section", "7 section"},
+		{"5 kms/h", "5 kilometers per hour"},
+		{"30 sec/min", "30 seconds per minute"},
+		{"1 min left", "1 minute left"},
+		{"1 hr", "1 hour"},
+		{"5 Mins", "5 minutes"},
+		{"2.5 hrs", "2.5 hours"},
+	})
+	run(t, "en-IN", ExpandUnits(EnIN), []tcase{
+		{"20-25°C", "20 to 25 degrees Celsius"},
+		{"-5km", "minus 5 kilometers"},
+		{"100 km/h", "100 kilometers per hour"},
+	})
+	run(t, "hi-IN", ExpandUnits(HiIN), []tcase{
+		{"-5km दूर", "-5km दूर"},
+	})
+}
+
+func TestUnitsAndNumbersAgreeOnDecimals(t *testing.T) {
+	f := NewChain(ExpandUnits(EnUS), ExpandNumbers(EnUS, 0))
+	run(t, "units+numbers", f, []tcase{
+		{"2.0km left", "two point zero kilometers left"},
+		{"1.5km left", "one point five kilometers left"},
+		{".1km left", "zero point one kilometers left"},
+	})
+}
+
+func TestCurrencyMinusSubCentAndGrouping(t *testing.T) {
+	run(t, "en-US", ExpandCurrency(EnUS), []tcase{
+		{"Calls are $0.0085 per minute", "Calls are zero point zero zero eight five dollars per minute"},
+		{"$0.005", "zero point zero zero five dollars"},
+		{"€0.001", "zero point zero zero one euros"},
+		{"$0.015", "zero dollars and one cent"},
+		{"$0.000", "zero dollars"},
+		{"$0.00849", "zero point zero zero eight four nine dollars"},
+		{"$0.0050", "zero point zero zero five dollars"},
+		{"$1.005", "one point zero zero five dollars"},
+
+		{"-$5", "minus five dollars"},
+		{"Your balance is -$2.50", "Your balance is minus two dollars and fifty cents"},
+		{"−€3", "minus three euros"},
+		{"(-$5)", "(minus five dollars)"},
+		{"Latte - $4.50", "Latte - four dollars and fifty cents"},
+
+		{"The premium is ₹1,00,000 per year", "The premium is one hundred thousand rupees per year"},
+		{"₹2,50,000.50", "two hundred and fifty thousand rupees and fifty paise"},
+		{"₹1,23,45,678", "twelve million, three hundred and forty-five thousand, six hundred and seventy-eight rupees"},
+		{"$1,234,567", "one million, two hundred and thirty-four thousand, five hundred and sixty-seven dollars"},
+		{"₹12,34,567m", "one million, two hundred and thirty-four thousand, five hundred and sixty-seven million rupees"},
+
+		{"₹2 crore", "two crore rupees"},
+		{"₹1.5 crore", "one point five crore rupees"},
+		{"₹5 lakh", "five lakh rupees"},
+		{"₹2.5 lakh", "two point five lakh rupees"},
+		{"₹5 lakhs", "five lakh rupees"},
+		{"₹2 crores", "two crore rupees"},
+		{"₹2.5 lac", "two point five lakh rupees"},
+		{"₹1.5cr", "one point five crore rupees"},
+		{"₹1.5 lakh crore", "one point five lakh crore rupees"},
+		{"₹45 lakh crores", "forty-five lakh crore rupees"},
+		{"₹5 lakh crorepati", "five lakh rupees crorepati"},
+		{"$5 thouſand", "five thouſand dollars"},
+		{"The flat costs ₹1.5 crore in Pune.", "The flat costs one point five crore rupees in Pune."},
+		{"₹5 lakeside", "five rupees lakeside"},
+
+		{"Only $.99 today", "Only zero dollars and ninety-nine cents today"},
+		{"£.50", "zero pounds and fifty pence"},
+		{"-$.25", "minus zero dollars and twenty-five cents"},
+		{"$.0085 per minute", "zero point zero zero eight five dollars per minute"},
+		{"$.5m", "zero point five million dollars"},
+		{"$.1.2", "$.1.2"},
+
+		{"Rs 500", "five hundred rupees"},
+		{"Rs. 500", "five hundred rupees"},
+		{"Rs.500", "five hundred rupees"},
+		{"Rs 2 crore", "two crore rupees"},
+		{"Rs 2.5 lakh", "two point five lakh rupees"},
+		{"Rs 42.50", "forty-two rupees and fifty paise"},
+		{"cars 500", "cars 500"},
+		{"Mrs 500", "Mrs 500"},
+		{"Audi RS3 costs more", "Audi RS3 costs more"},
+		{"RS232 port", "RS232 port"},
+		{"RS 500", "RS 500"},
+		{"rs 500", "rs 500"},
+		{"-Rs 5", "minus five rupees"},
+		{"-Rs 500", "minus five hundred rupees"},
+		{"-Rsvp now", "-Rsvp now"},
+		{"-RS 500", "-RS 500"},
+	})
+	run(t, "en-IN", ExpandCurrency(EnIN), []tcase{
+		{"-₹500", "minus five hundred rupees"},
+		{"₹0.005", "zero point zero zero five rupees"},
+		{"Rs .50", "zero rupees and fifty paise"},
+		{"₹1,00,000-₹2,00,000", "one lakh to two lakh rupees"},
+	})
+	run(t, "hi-IN", ExpandCurrency(HiIN), []tcase{
+		{"−₹500", "माइनस पाँच सौ रुपये"},
+		{"₹0.005", "शून्य दशमलव शून्य शून्य पाँच रुपये"},
+		{"₹10-₹20", "दस से बीस रुपये"},
+	})
+}
+
+func TestCurrencyRanges(t *testing.T) {
+	run(t, "en-US", ExpandCurrency(EnUS), []tcase{
+		{"$10-$20", "ten to twenty dollars"},
+		{"€5–€8", "five to eight euros"},
+		{"$150 - $200 a night", "one hundred and fifty to two hundred dollars a night"},
+		{"$10 -$5", "ten dollars minus five dollars"},
+		{"$10–$20", "ten to twenty dollars"},
+		{"$10k-$20k", "ten thousand dollars to twenty thousand dollars"},
+		{"₹1,00,000-₹2,00,000", "one hundred thousand to two hundred thousand rupees"},
+		{"$10-20", "ten to twenty dollars"},
+		{"€5–8 each", "five to eight euros each"},
+		{"$1.50-2.50", "one dollar and fifty cents to two dollars and fifty cents"},
+		{"$5M-10M", "five million dollars to ten million dollars"},
+		{"$500k-1M", "five hundred thousand dollars to one million dollars"},
+		{"$20-30 million", "twenty to thirty million dollars"},
+		{"$2-3bn", "two to three billion dollars"},
+		{"₹2-3 lakh crore", "two to three lakh crore rupees"},
+		{"Rs 10-20", "ten to twenty rupees"},
+		{"Rs 10-Rs 20", "ten to twenty rupees"},
+		{"$10-20%", "ten dollars-20%"},
+		{"$50-3-day pass", "fifty dollars-3-day pass"},
+		{"$5–30–day pass", "five dollars–30–day pass"},
+		{"$3-4 million-a-year", "three dollars-4 million-a-year"},
+		{"$99-12 month plan", "ninety-nine dollars-12 month plan"},
+		{"$50 - 2 nights", "fifty dollars - 2 nights"},
+		{"$50 - 200 nights", "fifty dollars - 200 nights"},
+		{"$100-2026-01-05", "one hundred dollars-2026-01-05"},
+	})
+}
+
+func TestPhoneNumbersSkipDecimalsAndMoney(t *testing.T) {
+	run(t, "en-US", ExpandPhoneNumbers(EnUS), []tcase{
+		{"Pi is approximately 3.1415926535.", "Pi is approximately 3.1415926535."},
+		{"Latitude 40.7127753000", "Latitude 40.7127753000"},
+		{"The budget is $2500000000.", "The budget is $2500000000."},
+		{"It cost ₹2500000000 to build", "It cost ₹2500000000 to build"},
+		{"Call 1.800.555.1234 or 800.555.1234", "Call 1 8 0 0 5 5 5 1 2 3 4 or 8 0 0 5 5 5 1 2 3 4"},
+	})
+	run(t, "en-IN", ExpandPhoneNumbers(EnIN), []tcase{
+		{"Pi is approximately 3.1415926535.", "Pi is approximately 3.1415926535."},
+	})
+}
+
+func TestNumbersMinusGroupingAndDots(t *testing.T) {
+	run(t, "cutoff", ExpandNumbers(EnUS, DefaultDigitCutoff), []tcase{
+		{"-5", "minus five"},
+		{"(-5)", "(minus five)"},
+		{"It is -5 outside and -2.5 inside", "It is minus five outside and minus two point five inside"},
+		{"−3", "minus three"},
+		{"-2026", "minus 2 0 2 6"},
+		{"5,000 people", "five thousand people"},
+		{"10,000,000", "ten million"},
+		{"12,345.5", "twelve thousand, three hundred and forty-five point five"},
+		{"5000 people", "5 0 0 0 people"},
+		{"1,00,000 people", "one hundred thousand people"},
+		{"2,50,000", "two hundred and fifty thousand"},
+		{"2,50,000.50", "two hundred and fifty thousand point five zero"},
+		{"10,00,000", "one million"},
+		{"1,23,45,678", "twelve million, three hundred and forty-five thousand, six hundred and seventy-eight"},
+		{"-1,00,000", "minus one hundred thousand"},
+		{"1, 20, 300", "one, twenty, three hundred"},
+		{"1,2,3", "one,two,three"},
+		{"10,20,30", "ten,twenty,thirty"},
+		{"a .5 chance", "a zero point five chance"},
+		{"a rate of .25", "a rate of zero point two five"},
+		{"(.75)", "(zero point seven five)"},
+		{"-.5", "minus zero point five"},
+		{"version 1.2.3", "version 1.2.3"},
+	})
+	run(t, "no cutoff", ExpandNumbers(EnUS, 0), []tcase{
+		{"5-10", "five-ten"},
+		{"10 - 5", "ten - five"},
+		{"COVID-19", "COVID-nineteen"},
+		{"555-1234", "five hundred and fifty-five-one thousand, two hundred and thirty-four"},
+		{"Update to version 1.2.3 today.", "Update to version 1.2.3 today."},
+		{"Connect to 192.168.1.1 now", "Connect to 192.168.1.1 now"},
+		{"It costs 3.5.", "It costs three point five."},
+		{"The meeting is at 9:05 today.", "The meeting is at 9:05 today."},
+		{"Doors open at 12:00.", "Doors open at 12:00."},
+		{"It ran for 1:30:45", "It ran for 1:30:45"},
+		{"Mix it 3:1 with water", "Mix it 3:1 with water"},
+		{"Step 1: open 2 files", "Step one: open two files"},
+	})
+	run(t, "en-IN", ExpandNumbers(EnIN, DefaultDigitCutoff), []tcase{
+		{"−3", "minus three"},
+		{"5,000 people", "five thousand people"},
+		{"10,00,000", "ten lakh"},
+		{"a .5 chance", "a zero point five chance"},
+	})
+	run(t, "hi-IN", ExpandNumbers(HiIN, DefaultDigitCutoff), []tcase{
+		{"−3", "माइनस तीन"},
+		{"1,00,000 लोग", "एक लाख लोग"},
+		{"Step 1: हाँ", "Step एक: हाँ"},
+	})
+}
+
+func TestVoiceFormatterUpstreamCases(t *testing.T) {
+	format := func(o VoiceFormatterOptions) *Chain {
+		f, err := NewVoiceFormatter(o)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return f
+	}
+	def := format(DefaultVoiceFormatterOptions(EnUS))
+	run(t, "default", def, []tcase{
+		{"Up 1.0%", "Up one percent"},
+		{"The budget is $2500000000.", "The budget is two billion, five hundred million dollars."},
+		{"charged -$5 last month", "charged minus five dollars last month"},
+		{"down -5°C today", "down minus 5 degrees Celsius today"},
+		{"It costs $10-20 a month", "It costs ten to twenty dollars a month"},
+		{"$10-$20 or 5-10%", "ten to twenty dollars or 5 to ten percent"},
+	})
+	zeros := DefaultVoiceFormatterOptions(EnUS)
+	zeros.PercentageTrailingZeros = true
+	run(t, "zeros", format(zeros), []tcase{{"Up 1.0%", "Up one point zero percent"}})
+	numbers := DefaultVoiceFormatterOptions(EnUS)
+	numbers.ExpandNumbers = true
+	run(t, "numbers", format(numbers), []tcase{{"Population is 1,00,000.", "Population is one hundred thousand."}})
 }

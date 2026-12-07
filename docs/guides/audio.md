@@ -241,7 +241,9 @@ func newInputFilter() filter.Filter {
 
 The filter runs on PCM. With native input, the session decodes the audio, filters it, and encodes it back.
 
-The [WebRTC transport](webrtc.md) takes the same `InputFilter` and `NewInputFilter` fields in `webrtc.Params`. It filters the decoded caller audio before the analyzer and before the audio enters the pipeline, and honours the same filter frames.
+When the filter's `Start` returns an error, the session pushes one non-fatal `ErrorFrame` upstream (`Fatal` false, so the pipeline keeps running) and passes the caller audio through unfiltered for the rest of the call.
+
+The [WebRTC transport](webrtc.md) takes the same `InputFilter` and `NewInputFilter` fields in `webrtc.Params`. It filters the decoded caller audio before the analyzer and before the audio enters the pipeline, honours the same filter frames, and handles a filter that fails to start the same way.
 
 ## Where VAD goes
 
@@ -317,7 +319,7 @@ Put it after `s.Input()`. `classify.NewEnergyClassifier()` labels each window `s
 
 ## Other audio helpers
 
-The `pcm` package works on 16-bit PCM byte slices: `Mix`, `Scale`, `ToMono`, `Interleave`, `RMS`, `DBFS`, `Volume`, `IsSilence` and `FadeOut`. The `wav` package reads (`ReadFile`, `Decode`) and writes (`WriteFile`, `Encode`, and a streaming `NewWriter`) 16-bit PCM WAV files. See the [audio reference](../reference/audio.md).
+The `pcm` package works on 16-bit PCM byte slices: `Mix`, `Scale`, `ToMono`, `RepeatChannels`, `Interleave`, `RMS`, `DBFS`, `Volume`, `IsSilence` and `FadeOut`. The `wav` package reads (`ReadFile`, `Decode`) and writes (`WriteFile`, `Encode`, and a streaming `NewWriter`) 16-bit PCM WAV files. See the [audio reference](../reference/audio.md).
 
 ## Next steps
 

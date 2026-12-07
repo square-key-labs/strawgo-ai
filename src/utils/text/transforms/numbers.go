@@ -9,7 +9,7 @@ const DefaultDigitCutoff = 2025
 
 const amountPattern = `\d{1,3}(?:,\d{3})+|\d{1,2}(?:,\d{2})+,\d{3}|\d+`
 
-var numberRe = regexp.MustCompile(`(-?)\b(` + amountPattern + `)(?:\.(\d+))?\b`)
+var numberRe = regexp.MustCompile(`([-−]?)(\b(?:` + amountPattern + `)|)(?:\.(\d+))?\b`)
 
 func ExpandNumbers(loc *Locale, digitCutoff int) Transform {
 	l := orDefault(loc)
@@ -18,8 +18,14 @@ func ExpandNumbers(loc *Locale, digitCutoff int) Transform {
 			whole := group(s, m, 2)
 			frac := group(s, m, 3)
 			start := m[4]
+			if whole == "" && !missingZero(s, start, frac) {
+				return "", 0, false
+			}
 			if structured(s, start, m[1]) {
 				return "", 0, false
+			}
+			if whole == "" {
+				whole = "0"
 			}
 			if frac == "" && len(whole) == 1 && l.inSpelledDigits(s, start, m[1]) {
 				return "", 0, false
@@ -27,7 +33,8 @@ func ExpandNumbers(loc *Locale, digitCutoff int) Transform {
 			sign := l.sign(s, m[0], start)
 			n, ok := parseWhole(whole)
 			leadingZero := len(whole) > 1 && whole[0] == '0' && !(frac == "" && n >= 1 && n <= 31 && l.nextToMonth(s, start, m[1]))
-			if !ok || (digitCutoff > 0 && n > uint64(digitCutoff)) || leadingZero {
+			aboveCutoff := digitCutoff > 0 && n > uint64(digitCutoff) && !strings.Contains(whole, ",")
+			if !ok || aboveCutoff || leadingZero {
 				out := l.spellDigits(whole)
 				if frac != "" {
 					out += " " + l.Point + " " + l.spellDigits(frac)
@@ -43,16 +50,28 @@ func (l *Locale) sign(s string, start, digits int) string {
 	if start == digits {
 		return ""
 	}
-	if r := runeBefore(s, start); isWordRune(r) || r == '.' || r == ',' {
-		return "-"
+	if !minusAt(s, start) {
+		return s[start:digits]
 	}
 	return l.Minus + " "
+}
+
+func minusAt(s string, i int) bool {
+	r := runeBefore(s, i)
+	return !isWordRune(r) && !strings.ContainsRune(".,/+%", r)
+}
+
+func missingZero(s string, dot int, frac string) bool {
+	r := runeBefore(s, dot)
+	return frac != "" && !isWordRune(r) && r != '.'
 }
 
 func structured(s string, start, end int) bool {
 	before, after := runeBefore(s, start), runeAt(s, end)
 	switch {
-	case before == ':' || before == '/' || after == ':' || after == '/':
+	case before == '/' || after == '/':
+		return true
+	case before == ':' && isDigit(runeBefore(s, start-1)), after == ':' && isDigit(runeAt(s, end+1)):
 		return true
 	case before == '.' && isDigit(runeBefore(s, start-1)):
 		return true

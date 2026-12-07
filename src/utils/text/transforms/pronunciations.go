@@ -44,18 +44,25 @@ func Pronunciations(words map[string]string, format PronunciationFormatter) (Tra
 		}
 		return keys[i] < keys[j]
 	})
-	re := regexp.MustCompile(`(?i)` + alternation(keys))
+	alts := make([]string, len(keys))
+	anchored := make([]*regexp.Regexp, len(keys))
+	for i, k := range keys {
+		alts[i] = foldPattern(k)
+		anchored[i] = regexp.MustCompile(`^(?i:` + alts[i] + `)`)
+	}
+	re := regexp.MustCompile(`(?i)` + strings.Join(alts, "|"))
 	standalone := func(s string, start, end int) bool {
 		before, after := runeBefore(s, start), runeAt(s, end)
 		return !isWordRune(before) && before != '-' && !isWordRune(after) && after != '-'
 	}
 	return Func(func(text string) string {
 		return rewrite(re, text, func(s string, m []int) (string, int, bool) {
-			for _, k := range keys {
-				end := m[0] + len(k)
-				if end > len(s) || !strings.EqualFold(s[m[0]:end], k) || !standalone(s, m[0], end) {
+			for i, k := range keys {
+				loc := anchored[i].FindStringIndex(s[m[0]:])
+				if loc == nil || !standalone(s, m[0], m[0]+loc[1]) {
 					continue
 				}
+				end := m[0] + loc[1]
 				word := s[m[0]:end]
 				if out, ok := format(word, phonemes[k]); ok {
 					return out, end, true
@@ -65,4 +72,16 @@ func Pronunciations(words map[string]string, format PronunciationFormatter) (Tra
 			return "", 0, false
 		})
 	}), unusable
+}
+
+func foldPattern(word string) string {
+	var b strings.Builder
+	for _, r := range word {
+		if r == 'i' || r == 'ı' {
+			b.WriteString("[iİı]")
+			continue
+		}
+		b.WriteString(regexp.QuoteMeta(string(r)))
+	}
+	return b.String()
 }

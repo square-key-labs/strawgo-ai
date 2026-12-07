@@ -144,6 +144,7 @@ Helpers for 16-bit little-endian PCM byte slices.
 | `Scale(dst, src []byte, factor float64) []byte` | Append `src × factor`. |
 | `Interleave(dst, left, right []byte) []byte` | Make stereo from two mono buffers. |
 | `ToMono(dst, src []byte, channels int) []byte` | Average channels to mono. |
+| `RepeatChannels(dst, src []byte, channels int) []byte` | Repeat each mono sample across `channels` interleaved channels. A trailing odd byte is dropped. |
 | `Peak(b []byte) int` | Largest absolute sample. |
 | `RMS(b []byte) float64`, `DBFS(b []byte) float64`, `ToDBFS(rms float64) float64` | Level: RMS as a fraction of full scale (0 to 1), and the same in dBFS, never below `MinDBFS` (-96). |
 | `Volume(b []byte) float64` | Level from -60 dBFS to 0 mapped to 0 to 1. |

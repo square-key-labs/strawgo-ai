@@ -24,6 +24,7 @@ type InputProcessor struct {
 	filterRate int
 	filterDone bool
 	filterBuf  []byte
+	filterErr  error
 }
 
 func newInputProcessor(s *Session) *InputProcessor {
@@ -83,7 +84,12 @@ func (p *InputProcessor) deliverAudio(f *frames.AudioFrame) {
 	if a := p.session.params.AudioInAnalyzer; a != nil {
 		a.AnalyzeAudio(f, p.emit)
 	}
+	failed := p.filterErr
+	p.filterErr = nil
 	p.audioMu.Unlock()
+	if failed != nil {
+		_ = p.PushError("input audio filter failed to start, passing audio through unfiltered", failed, false)
+	}
 	if !p.session.params.DisableAudioInPassthrough {
 		_ = p.PushFrame(f, frames.Downstream)
 	}
@@ -98,7 +104,7 @@ func (p *InputProcessor) applyFilter(f *frames.AudioFrame) {
 			_ = p.filter.Stop()
 		}
 		if err := p.filter.Start(f.SampleRate); err != nil {
-			p.session.log.Warn("input filter start: %v", err)
+			p.filterErr = err
 			p.filter = nil
 			return
 		}

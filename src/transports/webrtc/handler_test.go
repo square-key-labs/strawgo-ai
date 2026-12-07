@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/binary"
 	"encoding/json"
+	"errors"
 	"math"
 	"net"
 	"net/http"
@@ -1050,6 +1051,55 @@ func TestInputFilterStaysStoppedAfterEnd(t *testing.T) {
 	rates, stops, _, _ := flt.snapshot()
 	if len(rates) != 1 || stops != 1 {
 		t.Fatalf("filter starts = %d, stops = %d, want 1 and 1", len(rates), stops)
+	}
+}
+
+type failingFilter struct {
+	markingFilter
+}
+
+func (f *failingFilter) Start(rate int) error {
+	_ = f.markingFilter.Start(rate)
+	return errors.New("license rejected")
+}
+
+func TestInputFilterStartFailureReportsOnceAndPassesAudioThrough(t *testing.T) {
+	flt := &failingFilter{}
+	h, err := NewHandler(Config{
+		Handler: func(context.Context, *Session) error { return nil },
+		Params:  Params{NewInputFilter: func() filter.Filter { return flt }},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	s, err := newSession(h, "a", &recordingCodec{}, nil, nil, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = s.Close(); s.Wait() })
+	var mu sync.Mutex
+	var reported []error
+	in := s.Input()
+	in.SetOnError(func(_ processors.FrameProcessor, err error, _ string, _ int) {
+		mu.Lock()
+		reported = append(reported, err)
+		mu.Unlock()
+	})
+	chunk := []byte{1, 0, 2, 0}
+	for i := 0; i < 3; i++ {
+		f := frames.NewAudioFrame(append([]byte(nil), chunk...), 8000, 1)
+		in.deliverAudio(f)
+		if !bytes.Equal(f.Data, chunk) {
+			t.Fatalf("audio changed to %v, want it passed through", f.Data)
+		}
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	if len(reported) != 1 || !strings.Contains(reported[0].Error(), "license rejected") {
+		t.Fatalf("reported %v, want the start error once", reported)
+	}
+	if rates, _, _, seen := flt.snapshot(); len(rates) != 1 || len(seen) != 0 {
+		t.Fatalf("filter starts=%d chunks=%d, want 1 and 0", len(rates), len(seen))
 	}
 }
 
