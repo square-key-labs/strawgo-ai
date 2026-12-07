@@ -37,6 +37,7 @@ const (
 	ExtraEndpointSensitivity    = "endpoint_sensitivity"
 	ExtraEndpointLatencyLevel   = "endpoint_latency_adjustment_level"
 	ExtraClientReferenceID      = "client_reference_id"
+	ExtraEnableReconnect        = "enable_reconnect"
 )
 
 var (
@@ -78,6 +79,7 @@ type STTConfig struct {
 	EndpointSensitivity          *float64
 	EndpointLatencyLevel         *int
 	ClientReferenceID            string
+	EnableReconnect              bool
 	DisableVADForceTurnEndpoint  bool
 	DisableInterruptions         bool
 }
@@ -93,6 +95,8 @@ type STTService struct {
 
 	session atomic.Pointer[reconnect.Session]
 	sink    stt.Sink
+	resume  *streamReconnect
+	stop    chan struct{}
 
 	mu       sync.Mutex
 	final    []token
@@ -141,6 +145,9 @@ func NewSTTService(config STTConfig) *STTService {
 	if config.ClientReferenceID != "" {
 		extra[ExtraClientReferenceID] = config.ClientReferenceID
 	}
+	if config.EnableReconnect {
+		extra[ExtraEnableReconnect] = true
+	}
 	s := &STTService{
 		apiKey:          config.APIKey,
 		url:             url,
@@ -148,6 +155,10 @@ func NewSTTService(config STTConfig) *STTService {
 		channels:        channels,
 		vadForceEnd:     !config.DisableVADForceTurnEndpoint,
 		shouldInterrupt: !config.DisableInterruptions,
+		stop:            make(chan struct{}),
+	}
+	if config.EnableReconnect {
+		s.resume = newStreamReconnect()
 	}
 	s.Base = stt.NewStreaming("SonioxSTT", s, stt.Options{
 		Provider:   "soniox",
@@ -161,6 +172,15 @@ func NewSTTService(config STTConfig) *STTService {
 func (s *STTService) endpoint() (string, http.Header) {
 	header := http.Header{}
 	header.Set("Authorization", "Bearer "+s.apiKey)
+	if s.resume != nil {
+		url, resume, flush := s.resume.endpoint()
+		if flush {
+			s.finalizeTurn(false)
+		}
+		if resume {
+			return url, header
+		}
+	}
 	return s.url, header
 }
 
@@ -182,6 +202,9 @@ func (s *STTService) config() map[string]any {
 		"enable_speaker_diarization":        settings.Extra[ExtraSpeakerDiarization],
 		"enable_language_identification":    settings.Extra[ExtraLanguageIdentification],
 		"client_reference_id":               settings.Extra[ExtraClientReferenceID],
+	}
+	if on, _ := settings.Extra[ExtraEnableReconnect].(bool); on {
+		cfg[ExtraEnableReconnect] = true
 	}
 	return cfg
 }
@@ -234,54 +257,122 @@ func (s *STTService) Connect(ctx context.Context, sink stt.Sink) error {
 		Name:          "SonioxSTT",
 		Endpoint:      s.endpoint,
 		OnOpen:        s.onOpen,
-		OnMessage:     func(_ int, data []byte) { s.onMessage(data) },
-		OnDisconnect:  func(error) { s.finalizeTurn() },
+		OnMessage:     s.onRawMessage,
+		OnDisconnect:  func(error) { s.onDisconnect() },
 		OnError:       sink.Error,
 		CloseMessage:  &reconnect.Message{Type: websocket.TextMessage, Data: stopRecording},
 		KeepaliveIdle: keepaliveIdle,
 		Keepalive: func() (reconnect.Message, bool) {
-			return reconnect.Message{Type: websocket.TextMessage, Data: keepaliveMessage}, true
+			msg := reconnect.Message{Type: websocket.TextMessage, Data: keepaliveMessage}
+			if s.resume != nil {
+				return msg, s.resume.keepalive(msg)
+			}
+			return msg, true
 		},
 	})
 	s.session.Store(session)
 	session.Start(ctx)
+	if s.resume != nil {
+		go s.pingLoop(ctx, session)
+	}
 	return nil
 }
 
+func (s *STTService) pingLoop(ctx context.Context, session *reconnect.Session) {
+	t := time.NewTicker(reconnectTick)
+	defer t.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-s.stop:
+			return
+		case <-t.C:
+			s.resume.tick(session)
+		}
+	}
+}
+
+func (s *STTService) onRawMessage(_ int, data []byte) {
+	if s.resume != nil {
+		if session := s.session.Load(); session != nil && s.resume.consume(session, data) {
+			return
+		}
+	}
+	s.onMessage(data)
+}
+
+func (s *STTService) onDisconnect() {
+	if s.resume != nil {
+		if session := s.session.Load(); session != nil && s.resume.dropped(session) {
+			return
+		}
+	}
+	s.finalizeTurn(false)
+}
+
+func (s *STTService) send(msg reconnect.Message, droppable bool) {
+	session := s.session.Load()
+	switch {
+	case session == nil:
+	case s.resume != nil:
+		s.resume.send(session, msg)
+	case droppable:
+		session.SendDroppable(msg.Type, msg.Data)
+	default:
+		session.Send(msg.Type, msg.Data)
+	}
+}
+
 func (s *STTService) onOpen(w reconnect.Writer) error {
-	s.mu.Lock()
-	s.final = s.final[:0]
-	s.mu.Unlock()
 	data, err := json.Marshal(s.config())
 	if err != nil {
 		return err
 	}
+	if s.resume != nil {
+		return s.resume.open(s.session.Load(), w, data, s.clearFinal)
+	}
+	s.clearFinal()
 	return w.WriteMessage(websocket.TextMessage, data)
 }
 
+func (s *STTService) clearFinal() {
+	s.mu.Lock()
+	s.final = s.final[:0]
+	s.mu.Unlock()
+}
+
 func (s *STTService) SendAudio(audio []byte) {
-	if session := s.session.Load(); session != nil {
-		session.SendDroppable(websocket.BinaryMessage, audio)
-	}
+	s.send(reconnect.Message{Type: websocket.BinaryMessage, Data: audio}, true)
 }
 
 func (s *STTService) Finalize() {
 	if !s.vadForceEnd {
 		return
 	}
-	if session := s.session.Load(); session != nil && session.Connected() {
-		session.Send(websocket.TextMessage, finalizeMessage)
+	if session := s.session.Load(); session != nil && (session.Connected() || s.resume != nil) {
+		s.send(reconnect.Message{Type: websocket.TextMessage, Data: finalizeMessage}, false)
 	}
 }
 
 func (s *STTService) Disconnect(graceful bool) {
+	select {
+	case <-s.stop:
+	default:
+		close(s.stop)
+	}
 	if session := s.session.Load(); session != nil {
 		session.Close(graceful)
 	}
 }
 
 func (s *STTService) ApplySettings(frames.STTSettings) error {
-	if session := s.session.Load(); session != nil {
+	session := s.session.Load()
+	if s.resume != nil && session != nil {
+		s.resume.restart(session)
+		return nil
+	}
+	if session != nil {
 		session.Reconnect()
 	}
 	return nil
@@ -319,7 +410,7 @@ func (s *STTService) onMessage(data []byte) {
 		}
 		if t.IsFinal {
 			if isEnd(t) {
-				s.finalizeTurn()
+				s.finalizeTurn(t.Text == finalizedToken)
 			} else {
 				s.mu.Lock()
 				s.final = append(s.final, *t)
@@ -347,11 +438,11 @@ func (s *STTService) onMessage(data []byte) {
 		s.sink.Transcript(stt.Transcript{Text: text, Language: lang})
 	}
 	if resp.ErrorCode != nil || resp.ErrorMessage != "" {
-		s.finalizeTurn()
+		s.finalizeTurn(false)
 		s.sink.Error(fmt.Errorf("soniox error %v: %s", resp.ErrorCode, resp.ErrorMessage), false)
 	}
 	if resp.Finished {
-		s.finalizeTurn()
+		s.finalizeTurn(false)
 	}
 }
 
@@ -370,7 +461,7 @@ func (s *STTService) turnStarted() {
 	s.sink.Push(frames.NewProposedUserStartedSpeakingFrame(), frames.Upstream)
 }
 
-func (s *STTService) finalizeTurn() {
+func (s *STTService) finalizeTurn(confirmed bool) {
 	s.mu.Lock()
 	var text, lang string
 	if len(s.final) > 0 {
@@ -387,7 +478,7 @@ func (s *STTService) finalizeTurn() {
 		s.turnOpen = false
 	}
 	s.mu.Unlock()
-	if text != "" {
+	if text != "" || confirmed {
 		s.sink.Transcript(stt.Transcript{Text: text, Final: true, Finalized: true, Language: lang})
 	}
 	if closeTurn {

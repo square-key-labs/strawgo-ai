@@ -2,8 +2,10 @@ package deepgram
 
 import (
 	"context"
+	"io"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -328,4 +330,205 @@ func TestFluxEagerEndOfTurnSwitch(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestDeepgramSTT_EmptyFinalizeConfirmationPushesTranscriptionFinalized(t *testing.T) {
+	url := wsServer(t, func(_ *http.Request, conn *websocket.Conn) {
+		sent := false
+		for {
+			mt, data, err := conn.ReadMessage()
+			if err != nil {
+				return
+			}
+			if mt == websocket.BinaryMessage && !sent {
+				sent = true
+				_ = conn.WriteMessage(websocket.TextMessage, []byte(`{"type":"Results","is_final":true,"channel":{"alternatives":[{"transcript":"hello"}]}}`))
+			}
+			if mt == websocket.TextMessage && strings.Contains(string(data), "Finalize") {
+				_ = conn.WriteMessage(websocket.TextMessage, []byte(`{"type":"Results","is_final":true,"from_finalize":true,"channel":{"alternatives":[{"transcript":""}]}}`))
+			}
+		}
+	})
+	s := NewSTTService(STTConfig{APIKey: "k", BaseURL: url, SampleRate: 16000})
+	_, down := wire(t, s)
+	_ = s.QueueFrame(frames.NewStartFrame(), frames.Downstream)
+	_ = s.QueueFrame(frames.NewUserStartedSpeakingFrame(), frames.Downstream)
+	_ = s.QueueFrame(frames.NewAudioFrame(make([]byte, 640), 16000, 1), frames.Downstream)
+	waitFor(t, "final", func() bool { return len(transcripts(down.frames())) == 1 })
+	_ = s.QueueFrame(frames.NewUserStoppedSpeakingFrame(), frames.Downstream)
+	waitFor(t, "finalized confirmation", func() bool {
+		for _, f := range down.frames() {
+			if _, ok := f.(*frames.TranscriptionFinalizedFrame); ok {
+				return true
+			}
+		}
+		return false
+	})
+}
+
+func TestDeepgramSTT_RedactUsage(t *testing.T) {
+	on := true
+	u, _ := NewSTTService(STTConfig{APIKey: "k", RedactUsage: &on}).endpoint()
+	if !strings.Contains(u, "redact_usage=true") {
+		t.Fatalf("redact_usage missing: %s", u)
+	}
+	u, _ = NewSTTService(STTConfig{APIKey: "k"}).endpoint()
+	if strings.Contains(u, "redact_usage") {
+		t.Fatalf("redact_usage sent by default: %s", u)
+	}
+}
+
+func TestFluxVADForceTurnEndpoint(t *testing.T) {
+	forced := make(chan struct{}, 4)
+	url := wsServer(t, func(_ *http.Request, conn *websocket.Conn) {
+		_ = conn.WriteMessage(websocket.TextMessage, []byte(`{"type":"Connected"}`))
+		turn := 0
+		inTurn := false
+		for {
+			mt, data, err := conn.ReadMessage()
+			if err != nil {
+				return
+			}
+			switch {
+			case mt == websocket.BinaryMessage && !inTurn:
+				inTurn = true
+				_ = conn.WriteMessage(websocket.TextMessage, []byte(`{"type":"TurnInfo","event":"StartOfTurn","transcript":""}`))
+			case mt == websocket.TextMessage && strings.Contains(string(data), `"ForceEndTurn"`):
+				inTurn = false
+				turn++
+				text := map[int]string{1: "hello there"}[turn]
+				_ = conn.WriteMessage(websocket.TextMessage, []byte(`{"type":"TurnInfo","event":"EndOfTurn","trigger":"manual","transcript":"`+text+`"}`))
+				forced <- struct{}{}
+			}
+		}
+	})
+	s := NewFluxSTTService(FluxConfig{APIKey: "k", BaseURL: url, SampleRate: 16000, VADForceTurnEndpoint: true})
+	_, down := wire(t, s)
+	_ = s.QueueFrame(frames.NewStartFrame(), frames.Downstream)
+	turn := func() {
+		_ = s.QueueFrame(frames.NewVADUserStartedSpeakingFrame(0.2), frames.Downstream)
+		_ = s.QueueFrame(frames.NewAudioFrame(make([]byte, 640), 16000, 1), frames.Downstream)
+		waitFor(t, "start of turn", func() bool {
+			s.mu.Lock()
+			defer s.mu.Unlock()
+			return s.userSpeaking
+		})
+		_ = s.QueueFrame(frames.NewVADUserStoppedSpeakingFrame(0), frames.Downstream)
+		select {
+		case <-forced:
+		case <-time.After(5 * time.Second):
+			t.Fatal("ForceEndTurn not sent on VAD stop")
+		}
+	}
+	count := func() (finals, finalized, proposals int, meta *frames.ServiceMetadataFrame) {
+		for _, f := range down.frames() {
+			switch v := f.(type) {
+			case *frames.TranscriptionFrame:
+				finals++
+			case *frames.TranscriptionFinalizedFrame:
+				finalized++
+			case *frames.ProposedUserStartedSpeakingFrame, *frames.ProposedUserStoppedSpeakingFrame:
+				proposals++
+			case *frames.ServiceMetadataFrame:
+				meta = v
+			}
+		}
+		return
+	}
+	turn()
+	waitFor(t, "final transcript", func() bool { n, _, _, _ := count(); return n == 1 })
+	turn()
+	waitFor(t, "empty manual end of turn confirmed", func() bool { _, n, _, _ := count(); return n == 1 })
+	finals, _, proposals, meta := count()
+	if finals != 1 || proposals != 0 {
+		t.Fatalf("finals=%d proposals=%d", finals, proposals)
+	}
+	if meta == nil || meta.UserTurnStrategies != nil {
+		t.Fatalf("turn strategies recommended with VADForceTurnEndpoint: %+v", meta)
+	}
+}
+
+func TestDeepgramSegmentedSTT_TranscribesEachSegmentOverHTTP(t *testing.T) {
+	var mu sync.Mutex
+	var gotQuery url.Values
+	var gotAuth, gotType string
+	var gotBody []byte
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		body, _ := io.ReadAll(r.Body)
+		mu.Lock()
+		gotQuery, gotAuth, gotType, gotBody = r.URL.Query(), r.Header.Get("Authorization"), r.Header.Get("Content-Type"), body
+		mu.Unlock()
+		if r.URL.Path != "/v1/listen" {
+			http.NotFound(w, r)
+			return
+		}
+		_, _ = w.Write([]byte(`{"results":{"channels":[{"detected_language":"es","alternatives":[{"transcript":" hola amigo "}]}]}}`))
+	}))
+	t.Cleanup(server.Close)
+	on := true
+	s := NewSegmentedSTTService(SegmentedSTTConfig{
+		APIKey: "k", BaseURL: server.URL + "/", SampleRate: 16000, DetectLanguage: true,
+		Keyterms: []string{"Strawgo", "Pipecat"}, RedactUsage: &on, Tags: []string{"a"},
+		Extra: map[string]any{"numerals": true, "smart_format": true},
+	})
+	_, down := wire(t, s)
+	speakSegment(t, s, down)
+	waitFor(t, "transcript", func() bool { return len(transcripts(down.frames())) == 1 })
+	tr := transcripts(down.frames())[0]
+	if tr.Text != "hola amigo" || tr.Language != "es" {
+		t.Fatalf("transcript = %q lang=%q", tr.Text, tr.Language)
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	if gotAuth != "Token k" || gotType != "audio/wav" || string(gotBody[:4]) != "RIFF" {
+		t.Fatalf("auth=%q type=%q body=%q", gotAuth, gotType, gotBody[:4])
+	}
+	for k, want := range map[string]string{"model": DefaultSegmentedModel, "language": "en", "detect_language": "true", "redact_usage": "true", "numerals": "true", "smart_format": "true", "tag": "a"} {
+		if got := gotQuery[k]; len(got) != 1 || got[0] != want {
+			t.Errorf("%s = %v, want %q", k, got, want)
+		}
+	}
+	if got := gotQuery["keyterm"]; len(got) != 2 {
+		t.Errorf("keyterm = %v", got)
+	}
+}
+
+func TestDeepgramSegmentedSTT_ErrorCarriesCategory(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusUnauthorized)
+		_, _ = w.Write([]byte(`{"err_code":"INVALID_AUTH","err_msg":"Invalid credentials.","request_id":"r1"}`))
+	}))
+	t.Cleanup(server.Close)
+	s := NewSegmentedSTTService(SegmentedSTTConfig{APIKey: "bad", BaseURL: server.URL, SampleRate: 16000})
+	up, down := wire(t, s)
+	speakSegment(t, s, down)
+	var errFrame *frames.ErrorFrame
+	waitFor(t, "error", func() bool {
+		for _, f := range up.frames() {
+			if e, ok := f.(*frames.ErrorFrame); ok {
+				errFrame = e
+				return true
+			}
+		}
+		return false
+	})
+	if errFrame.Category != frames.ErrorCategoryAuthentication || !strings.Contains(errFrame.Error.Error(), "INVALID_AUTH - Invalid credentials. (request_id: r1)") {
+		t.Fatalf("error = %v category=%q", errFrame.Error, errFrame.Category)
+	}
+}
+
+func speakSegment(t *testing.T, s processors.FrameProcessor, down *collector) {
+	t.Helper()
+	_ = s.QueueFrame(frames.NewStartFrame(), frames.Downstream)
+	_ = s.QueueFrame(frames.NewVADUserStartedSpeakingFrame(0.2), frames.Downstream)
+	_ = s.QueueFrame(frames.NewAudioFrame(make([]byte, 640), 16000, 1), frames.Downstream)
+	waitFor(t, "audio forwarded", func() bool {
+		for _, f := range down.frames() {
+			if _, ok := f.(*frames.AudioFrame); ok {
+				return true
+			}
+		}
+		return false
+	})
+	_ = s.QueueFrame(frames.NewVADUserStoppedSpeakingFrame(0), frames.Downstream)
 }

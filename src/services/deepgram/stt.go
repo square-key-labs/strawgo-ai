@@ -31,17 +31,19 @@ type STTConfig struct {
 	SampleRate        int
 	KeepaliveInterval time.Duration
 	SmartFormat       bool
+	RedactUsage       *bool
 	BaseURL           string
 }
 
 type STTService struct {
 	*stt.Base
-	apiKey    string
-	encoding  string
-	baseURL   string
-	keepalive time.Duration
-	smart     bool
-	session   atomic.Pointer[reconnect.Session]
+	apiKey      string
+	encoding    string
+	baseURL     string
+	keepalive   time.Duration
+	smart       bool
+	redactUsage *bool
+	session     atomic.Pointer[reconnect.Session]
 }
 
 func NewSTTService(config STTConfig) *STTService {
@@ -66,11 +68,12 @@ func NewSTTService(config STTConfig) *STTService {
 		baseURL = DeepgramSTTURL
 	}
 	s := &STTService{
-		apiKey:    config.APIKey,
-		encoding:  encoding,
-		baseURL:   baseURL,
-		keepalive: keepalive,
-		smart:     config.SmartFormat,
+		apiKey:      config.APIKey,
+		encoding:    encoding,
+		baseURL:     baseURL,
+		keepalive:   keepalive,
+		smart:       config.SmartFormat,
+		redactUsage: config.RedactUsage,
 	}
 	s.Base = stt.NewStreaming("DeepgramSTT", s, stt.Options{
 		Provider:       "deepgram",
@@ -110,6 +113,9 @@ func (s *STTService) endpoint() (string, http.Header) {
 	params.Set("interim_results", "true")
 	if s.smart {
 		params.Set("smart_format", "true")
+	}
+	if s.redactUsage != nil {
+		params.Set("redact_usage", strconv.FormatBool(*s.redactUsage))
 	}
 	header := http.Header{}
 	header.Set("Authorization", "Token "+s.apiKey)

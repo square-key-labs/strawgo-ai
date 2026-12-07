@@ -15,6 +15,7 @@ import (
 
 	"github.com/gorilla/websocket"
 	"github.com/square-key-labs/strawgo-ai/src/frames"
+	"github.com/square-key-labs/strawgo-ai/src/logger"
 	"github.com/square-key-labs/strawgo-ai/src/services/reconnect"
 	"github.com/square-key-labs/strawgo-ai/src/services/stt"
 	"github.com/square-key-labs/strawgo-ai/src/turns"
@@ -30,6 +31,7 @@ const (
 	fluxConnectTimeout       = 10 * time.Second
 	fluxConfigureAckTimeout  = 5 * time.Second
 	fluxSilence              = 500 * time.Millisecond
+	fluxVADTTFSP99           = time.Second
 )
 
 const (
@@ -44,6 +46,8 @@ const (
 	FluxRedactUsage       = "redact_usage"
 	FluxLanguageHints     = "language_hints"
 )
+
+var forceEndTurnMessage = []byte(`{"type":"ForceEndTurn"}`)
 
 var (
 	fluxConfigureFields = []string{FluxKeyterm, FluxEOTThreshold, FluxEagerEOTThreshold, FluxEOTTimeoutMs, FluxLanguageHints, FluxNumerals, FluxProfanityFilter, FluxRedactUsage}
@@ -68,6 +72,7 @@ type FluxConfig struct {
 	MIPOptOut            *bool
 	Tags                 []string
 	DisableInterruptions bool
+	VADForceTurnEndpoint bool
 	EnableEagerEndOfTurn bool
 	EagerMatchPolicy     user_stop.EagerMatchPolicy
 	WatchdogMinTimeout   time.Duration
@@ -86,8 +91,10 @@ type FluxSTTService struct {
 	tags            []string
 	shouldInterrupt bool
 	eager           bool
+	vadForce        bool
 	watchdogMin     time.Duration
 	cfg             FluxConfig
+	log             *logger.Logger
 
 	session atomic.Pointer[reconnect.Session]
 	sink    stt.Sink
@@ -160,6 +167,18 @@ func NewFluxSTTService(config FluxConfig) *FluxSTTService {
 	if config.LanguageHints != nil {
 		extra[FluxLanguageHints] = config.LanguageHints
 	}
+	log := logger.WithPrefix("DeepgramFluxSTT")
+	if config.VADForceTurnEndpoint && config.EnableEagerEndOfTurn {
+		log.Warn("EnableEagerEndOfTurn is ignored with VADForceTurnEndpoint, where the pipeline's user turn strategies end turns")
+		config.EnableEagerEndOfTurn = false
+	}
+	if config.VADForceTurnEndpoint && config.DisableInterruptions {
+		log.Warn("DisableInterruptions is ignored with VADForceTurnEndpoint; configure interruptions on the user turn start strategy instead")
+	}
+	ttfs := 300 * time.Millisecond
+	if config.VADForceTurnEndpoint {
+		ttfs = fluxVADTTFSP99
+	}
 	s := &FluxSTTService{
 		apiKey:          config.APIKey,
 		baseURL:         baseURL,
@@ -167,8 +186,10 @@ func NewFluxSTTService(config FluxConfig) *FluxSTTService {
 		tags:            config.Tags,
 		shouldInterrupt: !config.DisableInterruptions,
 		eager:           config.EnableEagerEndOfTurn,
+		vadForce:        config.VADForceTurnEndpoint,
 		watchdogMin:     watchdog,
 		cfg:             config,
+		log:             log,
 	}
 	settings := frames.STTSettings{Model: model, Extra: extra}
 	s.applied = settings
@@ -176,7 +197,7 @@ func NewFluxSTTService(config FluxConfig) *FluxSTTService {
 		Provider:   "deepgram-flux",
 		Settings:   settings,
 		SampleRate: config.SampleRate,
-		TTFSP99:    300 * time.Millisecond,
+		TTFSP99:    ttfs,
 	})
 	return s
 }
@@ -260,11 +281,13 @@ func (s *FluxSTTService) endpoint() (string, http.Header) {
 func (s *FluxSTTService) Connect(ctx context.Context, sink stt.Sink) error {
 	s.sink = sink
 	meta := frames.NewServiceMetadataFrame(s.Name())
-	strategies := FluxUserTurnStrategies(s.shouldInterrupt)
-	if s.eager {
-		strategies = FluxEagerUserTurnStrategies(s.shouldInterrupt, s.cfg.EagerMatchPolicy)
+	if !s.vadForce {
+		strategies := FluxUserTurnStrategies(s.shouldInterrupt)
+		if s.eager {
+			strategies = FluxEagerUserTurnStrategies(s.shouldInterrupt, s.cfg.EagerMatchPolicy)
+		}
+		meta.UserTurnStrategies = &strategies
 	}
-	meta.UserTurnStrategies = &strategies
 	sink.Push(meta, frames.Downstream)
 	session := reconnect.New(reconnect.Config{
 		Name:         "DeepgramFluxSTT",
@@ -318,6 +341,23 @@ func (s *FluxSTTService) SendAudio(audio []byte) {
 		s.chunkDuration.Store(int64(time.Duration(len(audio)) * time.Second / time.Duration(rate*2)))
 	}
 	session.SendDroppable(websocket.BinaryMessage, audio)
+}
+
+func (s *FluxSTTService) ForceEndTurn() {
+	s.mu.Lock()
+	speaking := s.userSpeaking
+	s.mu.Unlock()
+	session := s.session.Load()
+	if !speaking || session == nil || !session.Connected() {
+		return
+	}
+	session.Send(websocket.TextMessage, forceEndTurnMessage)
+}
+
+func (s *FluxSTTService) Finalize() {
+	if s.vadForce {
+		s.ForceEndTurn()
+	}
 }
 
 func (s *FluxSTTService) Disconnect(graceful bool) {
@@ -456,6 +496,7 @@ type fluxMessage struct {
 	Code        string   `json:"code"`
 	ErrorCode   string   `json:"error_code"`
 	Description string   `json:"description"`
+	Trigger     string   `json:"trigger"`
 	Words       []struct {
 		Confidence *float64 `json:"confidence"`
 	} `json:"words"`
@@ -496,6 +537,12 @@ func (s *FluxSTTService) onMessage(data []byte) {
 		s.sink.Error(errors.New("deepgram flux: configure rejected: ["+orDefault(msg.ErrorCode, "unknown")+"] "+orDefault(msg.Description, "no description")), false)
 	case "TurnInfo":
 		s.onTurnInfo(&msg)
+	case "Warning":
+		if msg.Code == "FORCE_END_TURN_NO_ACTIVE_TURN" {
+			s.log.Debug("ForceEndTurn arrived with no active turn")
+		} else {
+			s.log.Warn("flux warning: [%s] %s", orDefault(msg.Code, "unknown"), orDefault(msg.Description, "no description"))
+		}
 	}
 }
 
@@ -518,7 +565,7 @@ func (s *FluxSTTService) onTurnInfo(msg *fluxMessage) {
 		s.turnLanguage = ""
 		s.armWatchdogLocked()
 		s.mu.Unlock()
-		s.broadcast(func() frames.Frame { return frames.NewProposedUserStartedSpeakingFrame() })
+		s.proposeTurn(func() frames.Frame { return frames.NewProposedUserStartedSpeakingFrame() })
 		if s.cfg.OnStartOfTurn != nil {
 			s.cfg.OnStartOfTurn(msg.Transcript)
 		}
@@ -544,10 +591,18 @@ func (s *FluxSTTService) onTurnInfo(msg *fluxMessage) {
 			s.watchdog.Stop()
 		}
 		s.mu.Unlock()
-		if s.confident(msg) {
+		confident := s.confident(msg)
+		switch {
+		case s.vadForce:
+			text := ""
+			if confident {
+				text = msg.Transcript
+			}
+			s.sink.Transcript(stt.Transcript{Text: text, Final: true, Finalized: msg.Trigger == "manual", Language: s.language(msg)})
+		case confident:
 			s.sink.Transcript(stt.Transcript{Text: msg.Transcript, Final: true, Finalized: true, Language: s.language(msg)})
 		}
-		s.broadcast(func() frames.Frame { return frames.NewProposedUserStoppedSpeakingFrame() })
+		s.proposeTurn(func() frames.Frame { return frames.NewProposedUserStoppedSpeakingFrame() })
 		if s.cfg.OnEndOfTurn != nil {
 			s.cfg.OnEndOfTurn(msg.Transcript)
 		}
@@ -599,7 +654,10 @@ func (s *FluxSTTService) confident(msg *fluxMessage) bool {
 	return n > 0 && sum/float64(n) > minConf
 }
 
-func (s *FluxSTTService) broadcast(build func() frames.Frame) {
+func (s *FluxSTTService) proposeTurn(build func() frames.Frame) {
+	if s.vadForce {
+		return
+	}
 	s.sink.Push(build(), frames.Downstream)
 	s.sink.Push(build(), frames.Upstream)
 }
@@ -629,7 +687,7 @@ func (s *FluxSTTService) endTurnCutShort() {
 	if text != "" {
 		s.sink.Transcript(stt.Transcript{Text: text, Final: true, Language: lang})
 	}
-	s.broadcast(func() frames.Frame { return frames.NewProposedUserStoppedSpeakingFrame() })
+	s.proposeTurn(func() frames.Frame { return frames.NewProposedUserStoppedSpeakingFrame() })
 }
 
 func (s *FluxSTTService) watchdogThreshold() time.Duration {

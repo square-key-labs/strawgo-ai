@@ -100,3 +100,11 @@ func TestTurnAnalyzerStopStrategyReportsMetricsOnce(t *testing.T) {
 		t.Fatal("metrics reported twice")
 	}
 }
+
+func TestTurnAnalyzerStopStrategyAnalyzesOnTranscriptionFinalized(t *testing.T) {
+	mock := &mockTurnAnalyzer{state: turn.TurnComplete}
+	strategy := user_stop.NewTurnAnalyzerUserTurnStopStrategy(mock)
+	if !strategy.ShouldStop(frames.NewTranscriptionFinalizedFrame()) {
+		t.Fatalf("expected a confirmed finalization to be analyzed like a final transcript")
+	}
+}

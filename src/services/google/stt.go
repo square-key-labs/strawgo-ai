@@ -9,7 +9,9 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"reflect"
 	"strings"
+	"sync"
 	"time"
 
 	"cloud.google.com/go/auth"
@@ -69,6 +71,10 @@ type STTService struct {
 	location string
 	baseURL  string
 	client   *http.Client
+
+	mu        sync.Mutex
+	applied   frames.STTSettings
+	languages []string
 }
 
 func NewSTTService(config STTConfig) (*STTService, error) {
@@ -127,9 +133,10 @@ func NewSTTService(config STTConfig) (*STTService, error) {
 	if config.DenoiserConfig != nil {
 		extra[STTExtraDenoiserConfig] = config.DenoiserConfig
 	}
+	s.applied = frames.STTSettings{Model: model, Extra: extra}
 	s.Base = stt.NewSegmented("GoogleSTT", s, stt.Options{
 		Provider:   "google",
-		Settings:   frames.STTSettings{Model: model, Extra: extra},
+		Settings:   s.applied,
 		SampleRate: config.SampleRate,
 		TTFSP99:    1570 * time.Millisecond,
 		MaxSegment: 55 * time.Second,
@@ -158,6 +165,19 @@ func sttLanguageCodes(settings frames.STTSettings) []string {
 	return codes
 }
 
+func (s *STTService) ApplySettings(current frames.STTSettings) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	switch {
+	case current.Language != s.applied.Language && current.Language != "":
+		s.languages = []string{current.Language}
+	case !reflect.DeepEqual(current.Extra[STTExtraLanguageCodes], s.applied.Extra[STTExtraLanguageCodes]):
+		s.languages = nil
+	}
+	s.applied = current
+	return nil
+}
+
 func (s *STTService) request(wav []byte) ([]byte, []string, error) {
 	settings := s.Settings()
 	pcm := wav
@@ -170,7 +190,12 @@ func (s *STTService) request(wav []byte) ([]byte, []string, error) {
 			features[f.field] = v
 		}
 	}
-	languages := sttLanguageCodes(settings)
+	s.mu.Lock()
+	languages := s.languages
+	s.mu.Unlock()
+	if languages == nil {
+		languages = sttLanguageCodes(settings)
+	}
 	cfg := map[string]any{
 		"explicitDecodingConfig": map[string]any{
 			"encoding":          "LINEAR16",

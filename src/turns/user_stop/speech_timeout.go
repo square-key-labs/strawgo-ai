@@ -92,6 +92,10 @@ func (s *SpeechTimeoutUserTurnStopStrategy) ShouldStop(frame any) bool {
 		s.finalized = false
 	case name == "TranscriptionFrame":
 		s.handleTranscription(frame, now)
+	case name == "TranscriptionFinalizedFrame":
+		s.finalized = true
+		s.sttDone = true
+		s.sttAt = time.Time{}
 	}
 
 	return s.ready()

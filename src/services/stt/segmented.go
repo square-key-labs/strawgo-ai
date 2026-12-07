@@ -100,6 +100,12 @@ func (s *segmenter) begin() {
 	s.preroll = s.preroll[:0]
 }
 
+func (s *segmenter) dropPreroll() {
+	if !s.active {
+		s.preroll = s.preroll[:0]
+	}
+}
+
 func (s *segmenter) end() {
 	if !s.active {
 		return

@@ -192,3 +192,21 @@ func TestSpeechTimeoutWithTurnAnalyzerStopsOnTranscriptWithoutVAD(t *testing.T) 
 		t.Fatalf("expected stop for a transcript the VAD never saw")
 	}
 }
+
+func TestSpeechTimeoutTranscriptionFinalizedEndsSTTWait(t *testing.T) {
+	strategy := user_stop.NewSpeechTimeoutUserTurnStopStrategy(20 * time.Millisecond)
+	strategy.SetTTFSP99Latency(10 * time.Second)
+	strategy.ShouldStop(frames.NewUserStartedSpeakingFrame())
+	strategy.ShouldStop(frames.NewTranscriptionFrame("hello", true))
+	strategy.ShouldStop(frames.NewInterimTranscriptionFrame("hello the", ""))
+	strategy.ShouldStop(frames.NewUserStoppedSpeakingFrame())
+	strategy.ShouldStop(frames.NewTranscriptionFinalizedFrame())
+	deadline, ok := strategy.NextDeadline()
+	if !ok || time.Until(deadline) > time.Second {
+		t.Fatalf("expected only the user speech timer to remain, deadline in %v", time.Until(deadline))
+	}
+	time.Sleep(time.Until(deadline) + 5*time.Millisecond)
+	if !strategy.ShouldStop(nil) {
+		t.Fatalf("expected the confirmation to end the turn without waiting for the STT timeout")
+	}
+}
