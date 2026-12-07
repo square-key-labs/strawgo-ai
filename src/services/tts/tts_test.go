@@ -1099,3 +1099,27 @@ func TestTTFBReportedWhenFirstAudioArrivesAfterStopTimeout(t *testing.T) {
 		t.Fatalf("TTFB metrics = %d, want 1", got)
 	}
 }
+
+type slowHTTPProvider struct {
+	delays map[string]time.Duration
+}
+
+func (h slowHTTPProvider) Synthesize(ctx context.Context, req Request) (io.ReadCloser, error) {
+	select {
+	case <-time.After(h.delays[req.Text]):
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	}
+	return io.NopCloser(bytes.NewReader(make([]byte, 320))), nil
+}
+
+func TestHTTPContextStaysOpenWhileSentenceSynthesizes(t *testing.T) {
+	hp := slowHTTPProvider{delays: map[string]time.Duration{"Second one.": 600 * time.Millisecond}}
+	r := newRig(t, NewHTTP("http-tts", hp, Options{SampleRate: 8000, StopTimeout: 200 * time.Millisecond}), nil)
+	llmTurn(r, "First one. Second one.")
+	fs := r.down.waitFor(t, "llm end", atLeast[*frames.LLMFullResponseEndFrame](1))
+	want := "llm-start|started|audio|text:First one.|audio|text:Second one.|stopped|llm-end"
+	if got := strings.Join(relevant(fs), "|"); got != want {
+		t.Fatalf("frames\n got %s\nwant %s", got, want)
+	}
+}

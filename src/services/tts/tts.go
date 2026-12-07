@@ -26,9 +26,10 @@ const (
 )
 
 type Word struct {
-	Text  string
-	Start time.Duration
-	End   time.Duration
+	Text       string
+	Start      time.Duration
+	End        time.Duration
+	OwnSpacing bool
 }
 
 type Sink interface {
@@ -447,7 +448,9 @@ func (b *Base) speak(ctx context.Context, id, text string) {
 	}
 	if b.http != nil {
 		began := time.Now()
+		b.pb.beginRequest(id)
 		b.synthesizeHTTP(ctx, id, text)
+		b.pb.endRequest(id)
 		if cfg.EnableMetrics {
 			b.emitMetrics(frames.ProcessingMetricsData{MetricsBase: b.metricsBase(), Value: time.Since(began)})
 		}
@@ -536,7 +539,11 @@ func (s sink) Audio(contextID string, audio []byte) {
 
 func (s sink) Words(contextID string, words []Word) {
 	for _, w := range words {
-		f := frames.NewTTSTextFrame(w.Text, frames.TextTypeWord, contextID)
+		textType := frames.TextTypeWord
+		if w.OwnSpacing {
+			textType = frames.TextTypeToken
+		}
+		f := frames.NewTTSTextFrame(w.Text, textType, contextID)
 		f.WillBeSpoken = true
 		f.SetMetadata("word_start_time", w.Start.Seconds())
 		if !s.b.pb.addFrame(contextID, f) {

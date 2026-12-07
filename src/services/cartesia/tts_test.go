@@ -215,3 +215,51 @@ func TestCartesiaTTS_InterruptionCancelsContext(t *testing.T) {
 		}
 	}
 }
+
+func TestCartesiaTTS_ThaiKeepsWrittenText(t *testing.T) {
+	upgrader := websocket.Upgrader{}
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		conn, err := upgrader.Upgrade(w, r, nil)
+		if err != nil {
+			return
+		}
+		defer conn.Close()
+		for {
+			_, data, err := conn.ReadMessage()
+			if err != nil {
+				return
+			}
+			var msg map[string]any
+			_ = json.Unmarshal(data, &msg)
+			id, _ := msg["context_id"].(string)
+			if transcript, _ := msg["transcript"].(string); transcript != "" {
+				words, _ := json.Marshal([]string{"ส", "ว", "ั", "ส", "ด", "ี", "ค", "ุ", "ณ"})
+				ts := fmt.Sprintf(`{"type":"timestamps","context_id":%q,"word_timestamps":{"words":%s,"start":[0,0.1,0.1,0.2,0.3,0.3,0.5,0.5,0.6]}}`, id, words)
+				_ = conn.WriteMessage(websocket.TextMessage, []byte(ts))
+				chunk := fmt.Sprintf(`{"type":"chunk","context_id":%q,"data":%q}`, id, base64.StdEncoding.EncodeToString(make([]byte, 320)))
+				_ = conn.WriteMessage(websocket.TextMessage, []byte(chunk))
+			}
+			if msg["continue"] == false {
+				_ = conn.WriteMessage(websocket.TextMessage, []byte(fmt.Sprintf(`{"type":"done","context_id":%q}`, id)))
+			}
+		}
+	}))
+	t.Cleanup(server.Close)
+	s := NewTTSService(TTSConfig{APIKey: "k", VoiceID: "v", Language: "th", BaseURL: "ws" + strings.TrimPrefix(server.URL, "http"), SampleRate: 16000})
+	_, down := wire(t, s)
+	_ = s.QueueFrame(frames.NewStartFrame(), frames.Downstream)
+	_ = s.QueueFrame(frames.NewTTSSpeakFrame("สวัสดี คุณ"), frames.Downstream)
+	waitFor(t, "stopped", func() bool { return count[*frames.TTSStoppedFrame](down.frames()) == 1 })
+	var parts []string
+	for _, f := range down.frames() {
+		if tf, ok := f.(*frames.TTSTextFrame); ok {
+			if tf.TextType != frames.TextTypeToken {
+				t.Fatalf("text type %q for %q", tf.TextType, tf.Text)
+			}
+			parts = append(parts, tf.Text)
+		}
+	}
+	if got := strings.Join(parts, "|"); got != "ส|วั|ส|ดี| คุ|ณ" {
+		t.Fatalf("word frames %q", got)
+	}
+}

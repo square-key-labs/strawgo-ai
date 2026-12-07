@@ -42,9 +42,9 @@ type ttsModelConfig struct {
 
 var ttsModels = map[string]ttsModelConfig{
 	"bulbul:v2":       {pitch: true, loudness: true, speaker: "anushka"},
-	"bulbul:v3-beta":  {temperature: true, speaker: "shubh"},
-	"bulbul:v3":       {temperature: true, speaker: "shubh"},
-	"bulbul:v4-flash": {pitch: true, loudness: true, speaker: "shubh_en_narration_gentle"},
+	"bulbul:v3-beta":  {pitch: true, loudness: true, temperature: true, speaker: "shubh"},
+	"bulbul:v3":       {pitch: true, loudness: true, temperature: true, speaker: "shubh"},
+	"bulbul:v4-flash": {pitch: true, loudness: true, temperature: true, speaker: "shubh_en_narration_gentle"},
 }
 
 var ttsLanguages = map[string]string{
@@ -68,6 +68,7 @@ type TTSConfig struct {
 	VoiceID      string
 	Language     string
 	Pace         float64
+	DictID       string
 	SampleRate   int
 	Params       map[string]any
 	StreamTokens bool
@@ -93,10 +94,13 @@ func ttsSettings(config TTSConfig) frames.TTSSettings {
 		pace := config.Pace
 		settings.Speed = &pace
 	}
-	if len(config.Params) > 0 {
-		settings.Extra = make(map[string]any, len(config.Params))
+	if len(config.Params) > 0 || config.DictID != "" {
+		settings.Extra = make(map[string]any, len(config.Params)+1)
 		for k, v := range config.Params {
 			settings.Extra[k] = v
+		}
+		if config.DictID != "" {
+			settings.Extra["dict_id"] = config.DictID
 		}
 	}
 	return settings
@@ -350,18 +354,8 @@ func (s *TTSService) onMessage(sink tts.Sink, data []byte) {
 		}
 		sink.Audio(id, audio)
 	case "event":
-		if msg.Data.EventType != "final" {
-			return
-		}
-		s.mu.Lock()
-		var done string
-		if !s.stale && len(s.order) > 0 {
-			done = s.order[0]
-			s.order = append(s.order[:0], s.order[1:]...)
-		}
-		s.mu.Unlock()
-		if done != "" {
-			sink.Done(done)
+		if msg.Data.EventType == "final" {
+			s.finishCurrent(sink)
 		}
 	case "error":
 		text := "sarvam TTS: " + msg.Data.Message
@@ -369,6 +363,20 @@ func (s *TTSService) onMessage(sink tts.Sink, data []byte) {
 			text += " (request ID: " + msg.Data.RequestID + ")"
 		}
 		sink.Error(errors.New(text), false)
+		s.finishCurrent(sink)
+	}
+}
+
+func (s *TTSService) finishCurrent(sink tts.Sink) {
+	s.mu.Lock()
+	var done string
+	if !s.stale && len(s.order) > 0 {
+		done = s.order[0]
+		s.order = append(s.order[:0], s.order[1:]...)
+	}
+	s.mu.Unlock()
+	if done != "" {
+		sink.Done(done)
 	}
 }
 
