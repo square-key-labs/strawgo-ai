@@ -848,3 +848,60 @@ func TestLiveServiceAnnouncesRealtimeUpstream(t *testing.T) {
 		}
 	}
 }
+
+func TestLiveServiceAppendedMessagesAnsweredWhenContextComesBack(t *testing.T) {
+	h := newLiveHarness(t, LiveConfig{APIKey: "k", Model: "gemini-2.5-flash-native-audio-preview-09-2025"})
+	defer h.close()
+	ctx := context.Background()
+
+	if err := h.service.HandleFrame(ctx, frames.NewLLMMessagesAppendFrame([]llm.Message{llm.User("too early")}, true), frames.Downstream); err != nil {
+		t.Fatal(err)
+	}
+	c := llm.NewContext(llm.User("hello"))
+	if err := h.service.HandleFrame(ctx, frames.NewLLMContextFrame(c), frames.Downstream); err != nil {
+		t.Fatal(err)
+	}
+	msg, ok := h.server.waitMessage(2*time.Second, hasKey("clientContent"))
+	if !ok {
+		t.Fatal("no clientContent for the context")
+	}
+	turns, _ := mustMap(t, msg["clientContent"], "clientContent")["turns"].([]any)
+	if len(turns) != 1 {
+		t.Fatalf("an append before the first context must not be sent: %v", msg)
+	}
+
+	appended := frames.NewLLMMessagesAppendFrame([]llm.Message{llm.System("be terse"), llm.User("what time is it")}, true)
+	if err := h.service.HandleFrame(ctx, appended, frames.Downstream); err != nil {
+		t.Fatal(err)
+	}
+	msg, ok = h.server.waitMessage(2*time.Second, hasKey("clientContent"))
+	if !ok {
+		t.Fatal("appended messages not sent")
+	}
+	cc := mustMap(t, msg["clientContent"], "clientContent")
+	turns, _ = cc["turns"].([]any)
+	if cc["turnComplete"] != false || len(turns) != 2 {
+		t.Fatalf("appended content = %v", cc)
+	}
+	for i, want := range []string{"be terse", "what time is it"} {
+		turn := mustMap(t, turns[i], "turn")
+		parts, _ := turn["parts"].([]any)
+		if turn["role"] != "user" || len(parts) != 1 || mustMap(t, parts[0], "part")["text"] != want {
+			t.Fatalf("turn %d = %v", i, turn)
+		}
+	}
+	if msg, ok := h.server.waitMessage(200*time.Millisecond, hasKey("clientContent")); ok {
+		t.Fatalf("the turn must wait for the context to come back upstream: %v", msg)
+	}
+	c.Add(appended.Messages...)
+	if err := h.service.HandleFrame(ctx, frames.NewLLMContextFrame(c), frames.Upstream); err != nil {
+		t.Fatal(err)
+	}
+	msg, ok = h.server.waitMessage(2*time.Second, hasKey("clientContent"))
+	if !ok {
+		t.Fatal("turn not completed when the context came back upstream")
+	}
+	if cc := mustMap(t, msg["clientContent"], "clientContent"); cc["turnComplete"] != true || cc["turns"] != nil {
+		t.Fatalf("turn completion = %v", cc)
+	}
+}

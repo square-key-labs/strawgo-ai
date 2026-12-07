@@ -522,14 +522,14 @@ func TestOpenAIRealtimeLLM_SessionUpdateOptions(t *testing.T) {
 			name: "server vad tuning, whisper drops prompt, reasoning stripped",
 			cfg: LLMConfig{
 				Model:               "gpt-realtime",
-				TurnDetection:       &TurnDetection{Threshold: 0.6, SilenceDurationMs: 700},
+				TurnDetection:       &TurnDetection{Threshold: 0.6, SilenceDurationMs: 700, IdleTimeoutMs: 6000},
 				TranscriptionPrompt: "names",
 				Truncation:          "disabled",
 				ReasoningEffort:     "high",
 			},
 			check: func(t *testing.T, session, input, output map[string]any) {
 				td := mustMapLLM(t, input["turn_detection"], "turn_detection")
-				if td["type"] != "server_vad" || td["threshold"] != 0.6 || td["silence_duration_ms"] != float64(700) {
+				if td["type"] != "server_vad" || td["threshold"] != 0.6 || td["silence_duration_ms"] != float64(700) || td["idle_timeout_ms"] != float64(6000) {
 					t.Fatalf("turn_detection = %v", td)
 				}
 				if _, present := mustMapLLM(t, input["transcription"], "transcription")["prompt"]; present {
@@ -649,5 +649,55 @@ func TestOpenAIRealtimeLLM_AnnouncesRealtimeUpstream(t *testing.T) {
 		if !ok || !f.(*frames.LLMServiceMetadataFrame).IsRealtimeService {
 			t.Fatalf("expected a realtime LLMServiceMetadataFrame upstream, got %v", f)
 		}
+	}
+}
+
+func TestOpenAIRealtimeLLM_AppendedMessagesAnsweredWhenContextComesBack(t *testing.T) {
+	h := newLLMRealtimeHarness(t, LLMConfig{APIKey: "k", SystemInstruction: "x"})
+	defer h.close()
+	ctx := context.Background()
+
+	if err := h.service.HandleFrame(ctx, frames.NewLLMMessagesAppendFrame([]llm.Message{llm.User("too early")}, true), frames.Downstream); err != nil {
+		t.Fatal(err)
+	}
+	c := llm.NewContext(llm.System("x"))
+	if err := h.service.HandleFrame(ctx, frames.NewLLMContextFrame(c), frames.Downstream); err != nil {
+		t.Fatal(err)
+	}
+	if msg, ok := h.server.waitMessage(2*time.Second, func(m map[string]any) bool {
+		return m["type"] == "response.create" || m["type"] == "conversation.item.create"
+	}); !ok || msg["type"] != "response.create" {
+		t.Fatalf("an append before the conversation is set up must not be sent: %v", msg)
+	}
+	h.server.send(map[string]any{"type": "response.created"})
+	h.server.send(map[string]any{"type": "response.done", "response": map[string]any{"status": "completed"}})
+	if _, ok := h.downstream.waitForFrame(2*time.Second, llmIsType[*frames.LLMFullResponseEndFrame]); !ok {
+		t.Fatal("first response never ended")
+	}
+
+	appended := frames.NewLLMMessagesAppendFrame([]llm.Message{llm.System("be terse"), llm.User("what time is it")}, true)
+	if err := h.service.HandleFrame(ctx, appended, frames.Downstream); err != nil {
+		t.Fatal(err)
+	}
+	for _, want := range [][2]string{{"system", "be terse"}, {"user", "what time is it"}} {
+		msg, ok := h.server.waitMessage(2*time.Second, func(m map[string]any) bool { return m["type"] != "session.update" })
+		if !ok || msg["type"] != "conversation.item.create" {
+			t.Fatalf("want item %v, got %v", want, msg)
+		}
+		item := mustMapLLM(t, msg["item"], "item")
+		content, _ := item["content"].([]any)
+		if item["role"] != want[0] || len(content) != 1 || mustMapLLM(t, content[0], "content")["text"] != want[1] {
+			t.Fatalf("item = %v, want %v", item, want)
+		}
+	}
+	if msg, ok := h.server.waitMessage(200*time.Millisecond, hasTypeLLM("response.create")); ok {
+		t.Fatalf("the append must wait for the context to come back upstream: %v", msg)
+	}
+	c.Add(appended.Messages...)
+	if err := h.service.HandleFrame(ctx, frames.NewLLMContextFrame(c), frames.Upstream); err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := h.server.waitMessage(2*time.Second, hasTypeLLM("response.create")); !ok {
+		t.Fatal("no response.create when the context came back upstream")
 	}
 }

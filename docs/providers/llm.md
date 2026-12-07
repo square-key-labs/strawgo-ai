@@ -183,7 +183,7 @@ Each package below has `NewLLMService(cfg LLMConfig) *llmservice.Service`, `NewP
 | `openrouter` | `https://openrouter.ai/api/v1` | `openai/gpt-4.1` | `OPENROUTER_API_KEY` | `developer` becomes `user`; for model names containing `gemini`, every system message after the first becomes `user` |
 | `perplexity` | `https://api.perplexity.ai` | `sonar` | `PERPLEXITY_API_KEY` | `developer` becomes `user`; no `stream_options`; tools are never sent; no `seed` |
 | `qwen` | `https://dashscope-intl.aliyuncs.com/compatible-mode/v1` | `qwen-plus` | `DASHSCOPE_API_KEY` | `developer` becomes `user` |
-| `sambanova` | `https://api.sambanova.ai/v1` | `Meta-Llama-3.3-70B-Instruct` | `SAMBANOVA_API_KEY` | `developer` becomes `user` |
+| `sambanova` | `https://api.sambanova.ai/v1` | `gemma-4-31B-it` | `SAMBANOVA_API_KEY` | `developer` becomes `user`; the default follows Pipecat, which says SambaNova retired `Meta-Llama-3.3-70B-Instruct`; SambaNova's public model list did not confirm that retirement as of 2026-12-07 |
 | `sarvam` | `https://api.sarvam.ai/v1` | `sarvam-m` | `SARVAM_API_KEY` | `developer` becomes `user`; constructors are `NewLLMService` and `NewLLMProvider` |
 | `together` | `https://api.together.xyz/v1` | `zai-org/GLM-5.2` | `TOGETHER_API_KEY` | `developer` becomes `user` |
 | `xai` | `https://api.x.ai/v1` | `grok-4.20-non-reasoning` | `XAI_API_KEY` | when the reported total counts reasoning tokens separately, they are added to completion tokens |
@@ -249,6 +249,28 @@ func newAzure() *llmservice.Service {
 			Model:  "my-gpt-deployment",
 		},
 		Endpoint: os.Getenv("AZURE_OPENAI_ENDPOINT"),
+	})
+}
+```
+
+## Deepgram
+
+`deepgram.NewLLMService(cfg)` runs Deepgram-hosted models through Deepgram's OpenAI-compatible `/v1/think` endpoint, with tool calling. `deepgram.NewLLMProvider(cfg)` returns the bare provider. Conventional key variable: `DEEPGRAM_API_KEY`.
+
+> **Warning:** the default model, `think-fast`, can only be used with Deepgram's Model Improvement Program (MIP). Under MIP, Deepgram may store your requests and use them to train future models. Deepgram's docs say: "Think-Fast can only be used with the Model Improvement Program" ([Voice agent LLM models](https://developers.deepgram.com/docs/voice-agent-llm-models)), and that only opted-out requests are kept no longer than needed to process them ([Model Improvement Program](https://developers.deepgram.com/docs/the-deepgram-model-improvement-partnership-program)). Setting `MIPOptOut` to true with `think-fast` is rejected. Check the MIP page for pricing before you opt out.
+
+| Field | Type | Default | Meaning |
+| --- | --- | --- | --- |
+| embedded `ServiceConfig` | | | as in the shared table; `BaseURL` defaults to `https://api.deepgram.com/v1`, `Model` to `think-fast` |
+| `ReasoningEffort` | `string` | unset (Deepgram's default) | Sent as `reasoning_effort`: `none`, `minimal`, `low`, `medium` or `high`. Anything but `none` adds reasoning tokens and latency. Overridable with `Extra["reasoning_effort"]`. |
+| `MIPOptOut` | `*bool` | nil (not sent) | Sent as `mip_opt_out` in the request body. |
+
+The key goes in `Authorization: Token <key>`. `developer` messages become `user`. `/v1/think` rejects fields it does not accept, so `top_p`, `seed`, `MaxTokens`, the context's tool choice and a response format are left out, each with a warning logged once. Message content must be plain text, and every tool needs a description.
+
+```go
+func newDeepgramLLM() *llmservice.Service {
+	return deepgram.NewLLMService(deepgram.LLMConfig{
+		ServiceConfig: openaicompat.ServiceConfig{APIKey: os.Getenv("DEEPGRAM_API_KEY")},
 	})
 }
 ```

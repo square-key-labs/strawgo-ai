@@ -271,3 +271,18 @@ func TestRunInferenceDoesNotWriteContext(t *testing.T) {
 		t.Fatalf("context mutated: %d messages", c.Len())
 	}
 }
+
+func TestMaxTokensSentAsMaxTokens(t *testing.T) {
+	var body map[string]any
+	srv := sseServer(t, func(_ *http.Request, b map[string]any) { body = b }, "data: {\"choices\":[{\"delta\":{\"content\":\"ok\"}}]}\n\n", "data: [DONE]\n\n")
+	limit := 12
+	if _, _, _, err := stream(context.Background(), NewProvider(LLMConfig{BaseURL: srv.URL}), userSnap("hi"), llm.Settings{Model: DefaultModel, MaxTokens: &limit}); err != nil {
+		t.Fatal(err)
+	}
+	if body["max_tokens"] != float64(12) {
+		t.Fatalf("max_tokens = %v in %v", body["max_tokens"], body)
+	}
+	if _, ok := body["max_completion_tokens"]; ok {
+		t.Fatalf("max_completion_tokens must not be sent: %v", body)
+	}
+}

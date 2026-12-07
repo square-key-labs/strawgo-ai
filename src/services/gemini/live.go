@@ -62,6 +62,7 @@ type LiveService struct {
 	tools             llm.Tools
 	llmCtx            *llm.Context
 	contextSent       bool
+	contentAwaiting   bool
 	resumeHandle      string
 	suppress          bool
 	userText          strings.Builder
@@ -194,11 +195,11 @@ func (s *LiveService) HandleFrame(ctx context.Context, frame frames.Frame, direc
 		return s.sendAudio(f)
 	case *frames.LLMContextFrame:
 		if f.Context != nil {
-			s.handleContext(f.Context)
+			s.handleContext(f.Context, direction)
 		}
 		return nil
 	case *frames.LLMMessagesAppendFrame:
-		s.appendMessages(f.Messages, f.RunLLM)
+		s.appendMessages(f.Messages)
 	case *frames.LLMSetToolsFrame:
 		s.mu.Lock()
 		s.tools = f.Tools
@@ -328,7 +329,11 @@ func markBlocking(tools []map[string]any) {
 }
 
 func (s *LiveService) sendTurn(turns []Content, complete bool) {
-	s.send(map[string]any{"clientContent": map[string]any{"turns": turns, "turnComplete": complete}})
+	content := map[string]any{"turnComplete": complete}
+	if len(turns) > 0 {
+		content["turns"] = turns
+	}
+	s.send(map[string]any{"clientContent": content})
 	if complete && s.isGemini3() {
 		s.send(map[string]any{"realtimeInput": map[string]any{"text": " "}})
 	}
@@ -378,7 +383,7 @@ func (s *LiveService) audioPrefix(f *frames.AudioFrame) string {
 	return s.inPrefix
 }
 
-func (s *LiveService) handleContext(c *llm.Context) {
+func (s *LiveService) handleContext(c *llm.Context, direction frames.FrameDirection) {
 	snapshot := c.Snapshot()
 	system, _ := s.conv.ConvertMessages(snapshot.Messages, "")
 	s.mu.Lock()
@@ -404,6 +409,14 @@ func (s *LiveService) handleContext(c *llm.Context) {
 			s.sendContext()
 		}
 		return
+	}
+	s.mu.Lock()
+	complete := direction == frames.Upstream && s.contentAwaiting
+	s.contentAwaiting = false
+	s.mu.Unlock()
+	if complete {
+		s.out.MarkRequest()
+		s.sendTurn(nil, true)
 	}
 	for _, m := range snapshot.Messages {
 		for _, p := range m.Parts {
@@ -435,18 +448,22 @@ func (s *LiveService) sendContext() {
 	s.sendTurn(contents, complete)
 }
 
-func (s *LiveService) appendMessages(msgs []llm.Message, run bool) {
-	if !s.socket.Ready() {
-		return
+func (s *LiveService) appendMessages(msgs []llm.Message) {
+	var turns []Content
+	for _, m := range msgs {
+		if text := m.Text(); text != "" {
+			turns = append(turns, Content{Role: "user", Parts: []wirePart{{Text: text}}})
+		}
 	}
-	_, contents := s.conv.ConvertMessages(msgs, "")
-	if len(contents) == 0 {
-		return
+	s.mu.Lock()
+	ready := s.llmCtx != nil && s.contextSent && s.socket.Ready()
+	if ready && len(turns) > 0 {
+		s.contentAwaiting = true
 	}
-	if run {
-		s.out.MarkRequest()
+	s.mu.Unlock()
+	if ready && len(turns) > 0 {
+		s.sendTurn(turns, false)
 	}
-	s.sendTurn(contents, run)
 }
 
 func (s *LiveService) deliverResult(id, name, content string) {

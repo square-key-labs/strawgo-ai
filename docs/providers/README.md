@@ -41,6 +41,7 @@ All LLM services return `*llmservice.Service` (or embed it), so function calling
 | AWS Bedrock | `src/services/aws/bedrock` | `NewLLMService`, `NewLLMServiceWithClient` | AWS SDK (`ConverseStream`) | tools, prompt caching, additional model request fields | unit-tested |
 | Azure OpenAI | `src/services/azureopenai` | `NewLLMService` | HTTP streaming (SSE) | tools, deployment or `/openai/v1` endpoints | untested |
 | Cerebras | `src/services/cerebras` | `NewLLMService` | HTTP streaming (SSE) | tools | untested |
+| Deepgram | `src/services/deepgram` | `NewLLMService` | HTTP streaming (SSE) to `/v1/think` | tools, reasoning effort; `think-fast` requires the Model Improvement Program | mock-tested |
 | DeepSeek | `src/services/deepseek` | `NewLLMService` | HTTP streaming (SSE) | tools, reasoning content (off by default) | untested |
 | Fireworks | `src/services/fireworks` | `NewLLMService` | HTTP streaming (SSE) | tools | untested |
 | Google Gemini | `src/services/gemini` | `NewLLMService` | HTTP streaming (SSE) | tools, thinking | mock-tested |
