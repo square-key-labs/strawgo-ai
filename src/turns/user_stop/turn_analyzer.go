@@ -19,7 +19,11 @@ func NewTurnAnalyzerUserTurnStopStrategy(analyzer turn.TurnAnalyzer) *TurnAnalyz
 }
 
 func (s *TurnAnalyzerUserTurnStopStrategy) ShouldStop(frame any) bool {
-	if s.analyzer == nil || frameinfo.Name(frame) != "TranscriptionFrame" || !frameinfo.IsFinal(frame) {
+	if s.analyzer == nil {
+		return false
+	}
+	name := frameinfo.Name(frame)
+	if name != "TranscriptionFinalizedFrame" && (name != "TranscriptionFrame" || !frameinfo.IsFinal(frame)) {
 		return false
 	}
 

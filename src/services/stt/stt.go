@@ -88,6 +88,10 @@ type Base struct {
 	ttfbTimer    *time.Timer
 
 	pendingAudioBytes atomic.Int64
+	finalizeRequested atomic.Bool
+
+	transformsMu sync.RWMutex
+	transforms   []*textTransform
 }
 
 func NewStreaming(name string, provider StreamingProvider, opts Options) *Base {
@@ -212,6 +216,9 @@ func (b *Base) HandleFrame(ctx context.Context, frame frames.Frame, direction fr
 		}
 	case *frames.STTMuteFrame:
 		b.muted.Store(f.Mute)
+		if f.Mute && b.segmented != nil {
+			b.segmented.dropPreroll()
+		}
 		return nil
 	case *frames.STTUpdateSettingsFrame:
 		if f.Service != nil && f.Service.Name() != b.Name() {
@@ -288,6 +295,7 @@ func (b *Base) userStarted() {
 		return
 	}
 	b.userSpeaking = true
+	b.finalizeRequested.Store(false)
 	b.cancelTTFB()
 	if b.segmented != nil {
 		b.segmented.begin()
@@ -301,6 +309,7 @@ func (b *Base) userStopped(speechEnd time.Time) {
 	b.userSpeaking = false
 	b.armTTFB(speechEnd)
 	if finalizer, ok := b.stream.(Finalizer); ok {
+		b.finalizeRequested.Store(true)
 		finalizer.Finalize()
 	}
 	if b.segmented != nil {
@@ -403,15 +412,22 @@ type sink struct {
 
 func (s sink) Transcript(t Transcript) {
 	if t.Text == "" {
+		if t.Final && t.Finalized && s.b.finalizeRequested.CompareAndSwap(true, false) {
+			s.b.onFinal(t)
+			_ = s.b.PushFrame(frames.NewTranscriptionFinalizedFrame(), frames.Downstream)
+		}
 		return
 	}
 	if !t.Final {
-		f := frames.NewInterimTranscriptionFrame(t.Text, "")
+		f := frames.NewInterimTranscriptionFrame(s.b.transformText(t.Text, TranscriptionInterim), "")
 		f.Language = t.Language
 		_ = s.b.PushFrame(f, frames.Downstream)
 		return
 	}
-	f := frames.NewTranscriptionFrame(t.Text, true)
+	if t.Finalized {
+		s.b.finalizeRequested.Store(false)
+	}
+	f := frames.NewTranscriptionFrame(s.b.transformText(t.Text, TranscriptionFinal), true)
 	f.Language = t.Language
 	s.b.onFinal(t)
 	s.b.emitUsage()
@@ -419,6 +435,9 @@ func (s sink) Transcript(t Transcript) {
 }
 
 func (s sink) Push(frame frames.Frame, direction frames.FrameDirection) {
+	if direction == frames.Downstream {
+		s.b.transformFrame(frame)
+	}
 	_ = s.b.PushFrame(frame, direction)
 }
 

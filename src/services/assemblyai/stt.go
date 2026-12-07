@@ -6,6 +6,7 @@ import (
 	"net/http"
 	"net/url"
 	"strconv"
+	"strings"
 	"sync/atomic"
 	"time"
 
@@ -17,9 +18,11 @@ import (
 
 const (
 	DefaultSampleRate = 16000
-	DefaultModel      = "u3-rt-pro"
+	DefaultModel      = "assemblyai-stt-3-7-realtime-agent"
 	DefaultBaseURL    = "wss://streaming.assemblyai.com/v3/ws"
 	minChunk          = 50 * time.Millisecond
+	minTail           = 20 * time.Millisecond
+	manualModePrefix  = "assemblyai-stt-3-7-realtime-agent"
 )
 
 var (
@@ -36,6 +39,7 @@ type STTConfig struct {
 	MaxTurnSilence     int
 	DisableFormatTurns bool
 	DisableVADEndpoint bool
+	Mode               string
 	KeytermsPrompt     []string
 	BaseURL            string
 	OnEndOfTurn        func(transcript string)
@@ -49,6 +53,7 @@ type STTService struct {
 	maxTurnSilence int
 	formatTurns    bool
 	vadEndpoint    bool
+	mode           string
 	keyterms       []string
 	onEndOfTurn    func(string)
 
@@ -73,6 +78,7 @@ func NewSTTService(config STTConfig) *STTService {
 		maxTurnSilence: config.MaxTurnSilence,
 		formatTurns:    !config.DisableFormatTurns,
 		vadEndpoint:    !config.DisableVADEndpoint,
+		mode:           config.Mode,
 		keyterms:       config.KeytermsPrompt,
 		onEndOfTurn:    config.OnEndOfTurn,
 	}
@@ -97,6 +103,13 @@ func (s *STTService) endpoint() (string, http.Header) {
 		params.Set("language_code", settings.Language)
 	}
 	params.Set("format_turns", strconv.FormatBool(s.formatTurns))
+	mode := s.mode
+	if mode == "" && s.vadEndpoint && strings.HasPrefix(settings.Model, manualModePrefix) {
+		mode = "manual"
+	}
+	if mode != "" {
+		params.Set("mode", mode)
+	}
 	if s.minTurnSilence > 0 {
 		params.Set("min_turn_silence", strconv.Itoa(s.minTurnSilence))
 	}
@@ -131,7 +144,7 @@ func (s *STTService) SendAudio(audio []byte) {
 	if session == nil {
 		return
 	}
-	chunk := int(minChunk.Seconds()*float64(s.SampleRate())) * 2
+	chunk := s.bytesFor(minChunk)
 	if len(s.buf) == 0 && len(audio) >= chunk {
 		session.SendDroppable(websocket.BinaryMessage, audio)
 		return
@@ -143,6 +156,10 @@ func (s *STTService) SendAudio(audio []byte) {
 	}
 }
 
+func (s *STTService) bytesFor(d time.Duration) int {
+	return int(d.Seconds()*float64(s.SampleRate())) * 2
+}
+
 func (s *STTService) Finalize() {
 	if !s.vadEndpoint {
 		return
@@ -151,7 +168,7 @@ func (s *STTService) Finalize() {
 	if session == nil {
 		return
 	}
-	if len(s.buf) > 0 {
+	if len(s.buf) >= s.bytesFor(minTail) {
 		session.SendDroppable(websocket.BinaryMessage, s.buf)
 		s.buf = nil
 	}
@@ -165,6 +182,9 @@ func (s *STTService) Disconnect(graceful bool) {
 		return
 	}
 	if graceful && len(s.buf) > 0 {
+		if n := s.bytesFor(minTail); len(s.buf) < n {
+			s.buf = append(s.buf, make([]byte, n-len(s.buf))...)
+		}
 		session.SendDroppable(websocket.BinaryMessage, s.buf)
 		s.buf = nil
 	}
@@ -194,10 +214,13 @@ func (s *STTService) onMessage(sink stt.Sink, data []byte) {
 	}
 	switch msg.Type {
 	case "Turn":
+		final := msg.EndOfTurn && (!s.formatTurns || msg.TurnIsFormatted)
 		if msg.Transcript == "" {
+			if final && s.vadEndpoint {
+				sink.Transcript(stt.Transcript{Final: true, Finalized: s.forced.Swap(false)})
+			}
 			return
 		}
-		final := msg.EndOfTurn && (!s.formatTurns || msg.TurnIsFormatted)
 		if msg.EndOfTurn && !final {
 			return
 		}

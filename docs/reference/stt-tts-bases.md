@@ -145,8 +145,8 @@ The sink is how a streaming provider sends results back. It is safe to call from
 
 | Method | Effect |
 | --- | --- |
-| `Transcript(t Transcript)` | Empty text is ignored. `Final: false` pushes an `InterimTranscriptionFrame`; `Final: true` pushes a `TranscriptionFrame` and records TTFB and usage metrics. |
-| `Push(frame frames.Frame, direction frames.FrameDirection)` | Push any other frame, for example `UserStartedSpeakingFrame` from a vendor's own turn detection. |
+| `Transcript(t Transcript)` | Empty text is ignored, except `Final: true, Finalized: true` answering the `Finalize` the base requested at the end of speech, which pushes a `TranscriptionFinalizedFrame` and records TTFB; a confirmation after the user spoke again pushes nothing. `Final: false` pushes an `InterimTranscriptionFrame`; `Final: true` pushes a `TranscriptionFrame` and records TTFB and usage metrics. |
+| `Push(frame frames.Frame, direction frames.FrameDirection)` | Push any other frame, for example `UserStartedSpeakingFrame` from a vendor's own turn detection. A downstream `TranscriptionFrame`, `InterimTranscriptionFrame` or `EagerTranscriptionFrame` goes through the text transforms first. |
 | `Error(err error, fatal bool)` | Push an `ErrorFrame` upstream. Fatal errors cancel the task by default. |
 
 ### Base methods and frames
@@ -158,13 +158,14 @@ The sink is how a streaming provider sends results back. It is safe to call from
 | `SetLanguage(language string)`, `SetModel(model string)` | `UpdateSettings` with one field; errors are logged. |
 | `SampleRate() int` | The input sample rate in use. |
 | `Muted() bool` | Whether an `STTMuteFrame` muted the service. |
+| `AddTextTransformer(fn TextTransform, kind TranscriptionType) (remove func())` | Rewrite transcripts of `kind` (`TranscriptionFinal`, `TranscriptionInterim` or `TranscriptionAny`) before they are pushed. `fn(text, kind)` sees an eager transcript as `TranscriptionFinal`. Transforms run in order; call `remove` to drop one. Safe from any goroutine. |
 
 | Frame | Action |
 | --- | --- |
 | `AudioFrame` (downstream) | Sent to the provider; forwarded unless `DropAudio`. |
 | `VADUserStartedSpeakingFrame`, `UserStartedSpeakingFrame` | Start of an utterance (segmented: begin a segment). |
 | `VADUserStoppedSpeakingFrame`, `UserStoppedSpeakingFrame` | End of an utterance: arm TTFB, call `Finalize`, close the segment. |
-| `STTMuteFrame` | Set muted; consumed. |
+| `STTMuteFrame` | Set muted; consumed. Segmented: muting outside a segment also drops the pre-roll audio. |
 | `STTUpdateSettingsFrame` | Apply if `Service` is nil or names this processor; consumed. |
 | `EndFrame`, `CancelFrame` | Disconnect gracefully or immediately. |
 

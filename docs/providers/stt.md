@@ -13,7 +13,7 @@ An STT service is a pipeline **processor** that receives the caller's audio as `
 | --- | --- | --- |
 | Partial transcripts while the caller is still talking | a websocket provider (Deepgram, AssemblyAI, Azure, Cartesia, ElevenLabs Realtime, Gladia, OpenAI Realtime, Sarvam, Sarvam Realtime, Soniox, AWS Transcribe) | they stream audio continuously and report interim results |
 | Turn ends decided by the STT vendor | `deepgram.NewFluxSTTService`, `soniox` with `DisableVADForceTurnEndpoint`, `gladia` with `EnableVAD`, `openai.NewRealtimeSTTService` with `TurnDetection` | these push their own user-turn strategies into the pipeline |
-| One request per utterance, no open socket | a segmented provider (Whisper, OpenAI, Groq, ElevenLabs Scribe, fal, Google) | the base buffers the turn and sends one WAV file |
+| One request per utterance, no open socket | a segmented provider (Whisper, OpenAI, Groq, ElevenLabs Scribe, fal, Google, Deepgram pre-recorded) | the base buffers the turn and sends one WAV file |
 | Telephony audio without resampling | `deepgram` with `Encoding: "mulaw"` | the service accepts 8 kHz mu-law directly |
 | AWS IAM or Google service-account credentials | `aws/transcribe`, `google` | they use the vendor SDK credential chains |
 
@@ -119,7 +119,9 @@ Every service on this page except the standalone OpenAI Realtime STT embeds `*st
 
 - `SampleRate()`: the rate the service sends to the vendor. It is the config's `SampleRate` if set, otherwise the pipeline's `AudioInSampleRate` (16000 by default), otherwise 16000.
 - `Settings()` and `UpdateSettings(delta)`: the current `frames.STTSettings{Model, Language, Extra}`.
-- Handling of `STTMuteFrame` (stop sending audio while muted) and `STTUpdateSettingsFrame`.
+- Handling of `STTMuteFrame` (stop sending audio while muted) and `STTUpdateSettingsFrame`. A segmented service also drops the pre-speech audio it holds when muted, so a turn spoken while muted is never transcribed.
+- `AddTextTransformer(fn, kind)`: rewrite each transcript before it is pushed, for example to keep a card number out of the context, the client and the logs. `fn` gets the text and its type: `stt.TranscriptionFinal` for a final transcript and for an eager transcript, `stt.TranscriptionInterim` for an interim one. Register it for one type or for `stt.TranscriptionAny`. Transforms run in the order added; the returned function removes the transform. An interim or eager transcript whose text a transform changed loses its `Result`.
+- A `frames.TranscriptionFinalizedFrame` when the vendor confirms a finalize requested at the end of the caller's speech but has no text left to send, because the text already arrived. The user-turn stop strategies treat it like a finalized transcript, so the turn ends without waiting for the STT timeout. Deepgram, Deepgram Flux (with `VADForceTurnEndpoint`), AssemblyAI and Soniox push it.
 - TTFB metrics (time from the end of the caller's speech to the final transcript) when metrics are enabled on the task.
 
 The library never reads environment variables for keys. The variable names below are the convention the examples use.
@@ -131,12 +133,13 @@ Universal streaming over a websocket. Conventional key variable: `ASSEMBLYAI_API
 | Field | Type | Default | Meaning |
 | --- | --- | --- | --- |
 | `APIKey` | `string` | none | Sent in the `Authorization` header. |
-| `Model` | `string` | `u3-rt-pro` | Sent as `speech_model`. |
+| `Model` | `string` | `assemblyai-stt-3-7-realtime-agent` | Sent as `speech_model`. |
 | `Language` | `string` | none | Sent as `language_code` when set. |
 | `SampleRate` | `int` | pipeline input rate | |
 | `MinTurnSilence`, `MaxTurnSilence` | `int` | 0 (not sent) | Sent as `min_turn_silence` and `max_turn_silence`. |
 | `DisableFormatTurns` | `bool` | false | `format_turns` is true unless set. |
 | `DisableVADEndpoint` | `bool` | false | When false, the service asks AssemblyAI to finalize the turn when the pipeline's VAD says the user stopped. |
+| `Mode` | `string` | none | Sent as `mode`: `min_latency`, `balanced`, `max_accuracy` or `manual`. Left empty with the VAD endpoint on and the `assemblyai-stt-3-7-realtime-agent` model, the service sends `manual`: AssemblyAI ends no turn on its own, so a pause shorter than the VAD's stop time (inside a phone number, say) no longer splits the turn. Set a preset to keep AssemblyAI's turn detection running. |
 | `KeytermsPrompt` | `[]string` | none | Sent as `keyterms_prompt`. |
 | `BaseURL` | `string` | `wss://streaming.assemblyai.com/v3/ws` | |
 | `OnEndOfTurn` | `func(string)` | nil | Called with the transcript when AssemblyAI reports end of turn. |
@@ -148,6 +151,8 @@ func newAssemblyAI() *assemblyai.STTService {
 ```
 
 Runtime changes reconnect the websocket with the new model and language.
+
+Audio left over at the VAD stop is sent before `ForceEndpoint` only when it is at least 20 ms long, the shortest chunk AssemblyAI accepts; a shorter tail starts the next chunk. On disconnect the last tail is padded with silence to 20 ms. An empty final after `ForceEndpoint` confirms the finalization.
 
 ## AWS Transcribe
 
@@ -236,6 +241,7 @@ Deepgram live transcription over a websocket. Conventional key variable: `DEEPGR
 | `SampleRate` | `int` | pipeline input rate | |
 | `KeepaliveInterval` | `time.Duration` | 5 s | A `KeepAlive` message is sent after this much idle time. |
 | `SmartFormat` | `bool` | false | Sends `smart_format=true`. |
+| `RedactUsage` | `*bool` | nil | Sent as `redact_usage`: Deepgram stores keyterms, keywords, replace, search and extra as `[REDACTED]` in its usage records. |
 | `BaseURL` | `string` | `wss://api.deepgram.com/v1/listen` | |
 
 ```go
@@ -250,6 +256,26 @@ func newDeepgram() *deepgram.STTService {
 ```
 
 Interim results are always requested. Runtime changes reconnect the websocket with the new query string.
+
+## Deepgram pre-recorded (segmented)
+
+`deepgram.NewSegmentedSTTService` transcribes each speech segment with one request to Deepgram's pre-recorded API (`POST /v1/listen`), with no websocket to keep alive. The pipeline's VAD marks the segments. Transcripts are final only. Conventional key variable: `DEEPGRAM_API_KEY`.
+
+| Field | Type | Default | Meaning |
+| --- | --- | --- | --- |
+| `APIKey` | `string` | none | Sent as `Authorization: Token <key>`. |
+| `BaseURL` | `string` | `https://api.deepgram.com` | A regional (`https://api.eu.deepgram.com`) or self-hosted endpoint. |
+| `HTTPClient` | `*http.Client` | 30 s timeout | |
+| `SampleRate` | `int` | pipeline input rate | |
+| `Model` | `string` | `nova-3-general` | |
+| `Language` | `string` | `en` | |
+| `DetectLanguage` | `bool` | false | Deepgram detects the language and each transcript carries it. |
+| `SmartFormat`, `FillerWords` | `bool` | false | |
+| `Keyterms`, `Tags` | `[]string` | none | Sent as repeated `keyterm` and `tag`. |
+| `RedactUsage`, `MIPOptOut` | `*bool` | nil | |
+| `Extra` | `map[string]any` | none | Any other pre-recorded query parameter; a slice is sent as a repeated parameter. Also updatable at runtime through `STTSettings.Extra`. |
+
+Settings are read for every request, so an update applies from the next segment. An HTTP error is reported with Deepgram's `err_code`, `err_msg` and `request_id`, and categorised by status (401 authentication, 429 rate limit, and so on). Diarized speaker runs are not supported, since `TranscriptionFrame` has no speaker field.
 
 ## Deepgram Flux
 
@@ -268,7 +294,8 @@ Deepgram's turn-taking model (`/v2/listen`). Flux decides when the caller's turn
 | `Numerals`, `ProfanityFilter`, `RedactUsage`, `MIPOptOut` | `*bool` | nil | |
 | `Redact` | `string` | none | |
 | `Tags` | `[]string` | none | |
-| `DisableInterruptions` | `bool` | false | When true, the caller starting to speak does not interrupt the bot. |
+| `DisableInterruptions` | `bool` | false | When true, the caller starting to speak does not interrupt the bot. Ignored with `VADForceTurnEndpoint`. |
+| `VADForceTurnEndpoint` | `bool` | false | Let the pipeline's user-turn strategies end turns instead of Flux. The service recommends no strategies and proposes no turn starts or stops; each VAD stop sends Flux a `ForceEndTurn`, and a manual end of turn counts as a finalized transcript. `EnableEagerEndOfTurn` is ignored with it. The STT p99 latency reported is 1 s. |
 | `EnableEagerEndOfTurn` | `bool` | false | Answer Flux's eager end of turn speculatively: the LLM starts on the eager transcript and its reply is held until the turn is confirmed. Pushes `EagerTranscriptionFrame` and, on `TurnResumed`, `UserTurnResponseCancelFrame`, and recommends `FluxEagerUserTurnStrategies`. See [Turn-taking: speculative replies](../guides/turn-taking.md#speculative-replies-eager-end-of-turn). |
 | `EagerMatchPolicy` | `user_stop.EagerMatchPolicy` | `user_stop.NormalizedMatch{}` | With `EnableEagerEndOfTurn`, decides whether the final transcript still matches the eager one. `user_stop.ExactMatch{}` requires identical text. |
 | `WatchdogMinTimeout` | `time.Duration` | 500 ms | |
@@ -280,7 +307,9 @@ func newFlux() *deepgram.FluxSTTService {
 }
 ```
 
-`deepgram.FluxUserTurnStrategies(enableInterruptions)` returns the same strategies if you want to set them on the task yourself, and `deepgram.FluxEagerUserTurnStrategies(enableInterruptions, policy)` the ones recommended with `EnableEagerEndOfTurn`. Runtime changes to keyterms, thresholds, language hints, numerals, profanity filter or redact-usage are sent as a configure message without reconnecting. Changing the model or `redact` reconnects, and the reconnect waits until the caller stops speaking.
+`deepgram.FluxUserTurnStrategies(enableInterruptions)` returns the same strategies if you want to set them on the task yourself, and `deepgram.FluxEagerUserTurnStrategies(enableInterruptions, policy)` the ones recommended with `EnableEagerEndOfTurn`. Runtime changes to keyterms, thresholds, language hints, numerals, profanity filter or redact-usage are sent as a configure message without reconnecting. Changing the model or `redact` reconnects, and the reconnect waits until the caller stops speaking. Each reconnect uses the current settings, so updated thresholds survive it.
+
+`ForceEndTurn()` asks Flux to finalize the audio sent so far, for example on a push-to-talk release. It does nothing while no turn is in progress. With `VADForceTurnEndpoint`, the turn callbacks follow Flux's turns, not the pipeline's: `OnEndOfTurn` fires on every finalization.
 
 ## ElevenLabs Scribe
 
@@ -537,7 +566,7 @@ Sarvam's low-latency realtime STT over a websocket (`wss://api.sarvam.ai/speech-
 | Field | Type | Default | Meaning |
 | --- | --- | --- | --- |
 | `APIKey` | `string` | none | Sent as the `API-SUBSCRIPTION-KEY` header. |
-| `Model` | `string` | `saaras:v3-realtime` | Only `saaras:v3-realtime` and `saaras:v4` are accepted. The second-generation model is `saaras:v4` with no `-realtime` suffix; Sarvam rejects `saaras:v4-realtime`. |
+| `Model` | `string` | `saaras:v4` | Only `saaras:v3-realtime` and `saaras:v4` are accepted. The second-generation model is `saaras:v4` with no `-realtime` suffix; Sarvam rejects `saaras:v4-realtime`. |
 | `Language` | `string` | `en-IN` | Short codes such as `hi` or `or` are mapped to `hi-IN`, `or-IN` and so on. `auto` asks Sarvam to detect the language of each utterance. Other values are sent as given. |
 | `StreamType` | `string` | `balanced` | `fast`, `balanced` or `simulated`. |
 | `Mode` | `string` | `transcribe` | |
@@ -547,7 +576,7 @@ Sarvam's low-latency realtime STT over a websocket (`wss://api.sarvam.ai/speech-
 | `MinSpeechDurationMS` | `*int` | nil | |
 | `PrefixPaddingMS` | `*int` | nil | |
 | `ReturnTimestamps` | `bool` | false | |
-| `Keyterms` | `[]string` | nil | Recognition hints for `saaras:v4`, one phrase per item. |
+| `Keyterms` | `[]string` | nil | Initial recognition hints for `saaras:v4`, one phrase per item. Change them mid-call with `STTSettings.Extra[sarvam.RealtimeExtraKeyterms]`; they are sent in a `config.update` without reconnecting. |
 | `SampleRate` | `int` | pipeline input rate | Must be 8000 or 16000. |
 | `KeepaliveInterval` | `time.Duration` | 0 (off) | When set, an idle connection is kept open with Sarvam's `ping` event. |
 | `BaseURL` | `string` | `wss://api.sarvam.ai/speech-to-text-realtime/ws` | |
@@ -565,7 +594,7 @@ How it behaves:
 - Audio is sent as base64 PCM in 50 ms `audio_input` events.
 - Sarvam's `vad.speech_start` and `vad.speech_end` are pushed upstream as user started and stopped speaking frames.
 - `transcript.partial` becomes an `InterimTranscriptionFrame` and `transcript.final` a finalized `TranscriptionFrame`.
-- An `error` event is pushed as a non-fatal error. A connection Sarvam closes with code 4000 (rejected settings, such as an unknown model or language) is reported as fatal and is not retried.
+- An `error` event is pushed as an error. A fatal one (`is_fatal`) that refuses the connection for good (an invalid key, a model the account can't use, a rejected setting, by `status_code` or `code`) is reported as fatal with its category and the service stops after that one attempt; a rate limit or exhausted credits is still retried. A connection Sarvam closes with code 4000 (rejected settings, such as an unknown model or language) is reported as fatal and is not retried.
 - If the connection drops mid-utterance, the utterance is ended and the latest partial transcript is pushed as the final transcript.
 - Sarvam does the endpointing. The pipeline-driven `manual` endpointing mode is not supported.
 
@@ -590,6 +619,7 @@ Soniox real-time transcription over a websocket. Conventional key variable: `SON
 | `ClientReferenceID` | `string` | none | |
 | `DisableVADForceTurnEndpoint` | `bool` | false | When false, the pipeline's VAD forces Soniox to end the turn. When true, Soniox's own endpoint detection decides and the service pushes its own turn strategies. |
 | `DisableInterruptions` | `bool` | false | With Soniox endpointing, caller speech does not interrupt the bot. |
+| `EnableReconnect` | `bool` | false | Use [Soniox stream reconnect](https://docs.soniox.com/stt/rt/stream-reconnect): a dropped connection resumes the same stream, resending the audio Soniox is missing, so no audio or transcript is lost. Soniox bills the up to 20 s a dropped stream waits for the reconnect. If Soniox refuses or the window closes, a fresh stream starts. |
 
 ```go
 func newSoniox() *soniox.STTService {
@@ -625,9 +655,9 @@ func newWhisper() *whisper.STTService {
 
 Queue an `STTUpdateSettingsFrame` on the task. The base merges the delta into its settings and then:
 
-- **Segmented** services (Whisper, OpenAI, Groq, ElevenLabs Scribe, fal, Google) use the new settings for the next utterance.
+- **Segmented** services (Whisper, OpenAI, Groq, ElevenLabs Scribe, fal, Google, Deepgram pre-recorded) use the new settings for the next utterance.
 - **Most streaming** services reconnect the websocket with the new settings: AssemblyAI, Azure, Cartesia, Deepgram, ElevenLabs Realtime, Sarvam, Soniox. AWS Transcribe restarts its stream.
-- **OpenAI Realtime transcription** sends a `session.update`. **Sarvam Realtime** sends a `config.update` for a language change and reconnects for a model change. **Deepgram Flux** sends a configure message or reconnects, as described above.
+- **OpenAI Realtime transcription** sends a `session.update`. **Sarvam Realtime** sends a `config.update` for a language or keyterms change and reconnects for a model change. **Deepgram Flux** sends a configure message or reconnects, as described above.
 - **Gladia** keeps the new settings until its next reconnect.
 
 ```go
