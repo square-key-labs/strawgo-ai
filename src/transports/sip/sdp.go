@@ -33,12 +33,44 @@ type sdpCrypto struct {
 	key []byte
 }
 
+type direction string
+
+const (
+	dirSendRecv direction = "sendrecv"
+	dirSendOnly direction = "sendonly"
+	dirRecvOnly direction = "recvonly"
+	dirInactive direction = "inactive"
+)
+
+func (d direction) sends() bool    { return d == dirSendRecv || d == dirSendOnly }
+func (d direction) receives() bool { return d == dirSendRecv || d == dirRecvOnly }
+
+func (d direction) reverse() direction {
+	switch d {
+	case dirSendOnly:
+		return dirRecvOnly
+	case dirRecvOnly:
+		return dirSendOnly
+	}
+	return d
+}
+
+type sdpMedia struct {
+	media   string
+	proto   string
+	formats []string
+}
+
 type sdpDesc struct {
 	ip     net.IP
 	port   int
+	proto  string
 	secure bool
 	codecs []codec
 	crypto *sdpCrypto
+	dir    direction
+	media  []sdpMedia
+	audio  int
 }
 
 func parseSDP(body []byte) (sdpDesc, error) {
@@ -47,14 +79,20 @@ func parseSDP(body []byte) (sdpDesc, error) {
 		return sdpDesc{}, fmt.Errorf("sip: parse SDP: %w", err)
 	}
 	var md *sdp.MediaDescription
-	for _, m := range s.MediaDescriptions {
-		if m.MediaName.Media == "audio" && m.MediaName.Port.Value != 0 {
-			md = m
-			break
+	d := sdpDesc{dir: dirSendRecv, audio: -1}
+	for i, m := range s.MediaDescriptions {
+		d.media = append(d.media, sdpMedia{media: m.MediaName.Media, proto: strings.Join(m.MediaName.Protos, "/"), formats: m.MediaName.Formats})
+		if md == nil && m.MediaName.Media == "audio" && m.MediaName.Port.Value != 0 {
+			md, d.audio = m, i
 		}
 	}
 	if md == nil {
 		return sdpDesc{}, errors.New("sip: SDP has no audio stream")
+	}
+	for _, a := range s.Attributes {
+		if dir, ok := parseDirection(a.Key); ok {
+			d.dir = dir
+		}
 	}
 	conn := s.ConnectionInformation
 	if md.ConnectionInformation != nil {
@@ -63,11 +101,10 @@ func parseSDP(body []byte) (sdpDesc, error) {
 	if conn == nil || conn.Address == nil {
 		return sdpDesc{}, errors.New("sip: SDP has no connection address")
 	}
-	d := sdpDesc{
-		ip:     net.ParseIP(conn.Address.Address),
-		port:   md.MediaName.Port.Value,
-		secure: strings.Contains(strings.Join(md.MediaName.Protos, "/"), "SAVP"),
-	}
+	d.ip = net.ParseIP(conn.Address.Address)
+	d.port = md.MediaName.Port.Value
+	d.proto = d.media[d.audio].proto
+	d.secure = strings.Contains(d.proto, "SAVP")
 	if d.ip == nil {
 		return sdpDesc{}, fmt.Errorf("sip: SDP connection address %q is not an IP", conn.Address.Address)
 	}
@@ -86,8 +123,12 @@ func parseSDP(body []byte) (sdpDesc, error) {
 				delete(names, pt)
 			}
 		case "crypto":
-			if d.crypto == nil {
+			if d.secure && d.crypto == nil {
 				d.crypto = parseCrypto(a.Value)
+			}
+		default:
+			if dir, ok := parseDirection(a.Key); ok {
+				d.dir = dir
 			}
 		}
 	}
@@ -112,12 +153,35 @@ func parseCrypto(v string) *sdpCrypto {
 	if err != nil {
 		return nil
 	}
-	inline, _, _ := strings.Cut(strings.TrimPrefix(f[2], "inline:"), "|")
-	key, err := base64.StdEncoding.DecodeString(inline)
+	if len(f) > 3 || strings.Contains(f[2], ";") {
+		return nil
+	}
+	parts := strings.Split(strings.TrimPrefix(f[2], "inline:"), "|")
+	if len(parts) > 2 || (len(parts) == 2 && !validLifetime(parts[1])) {
+		return nil
+	}
+	key, err := base64.StdEncoding.DecodeString(parts[0])
 	if err != nil || len(key) != srtpKeySaltLen {
 		return nil
 	}
 	return &sdpCrypto{tag: tag, key: key}
+}
+
+func validLifetime(v string) bool {
+	if exp, ok := strings.CutPrefix(v, "2^"); ok {
+		n, err := strconv.Atoi(exp)
+		return err == nil && n > 0 && n <= 48
+	}
+	n, err := strconv.ParseUint(v, 10, 64)
+	return err == nil && n > 0
+}
+
+func parseDirection(key string) (direction, bool) {
+	switch d := direction(key); d {
+	case dirSendRecv, dirSendOnly, dirRecvOnly, dirInactive:
+		return d, true
+	}
+	return "", false
 }
 
 func negotiate(remote []codec) ([]codec, error) {
@@ -140,16 +204,35 @@ func negotiate(remote []codec) ([]codec, error) {
 }
 
 func buildSDP(ip net.IP, port int, sessID, version uint64, codecs []codec, crypto *sdpCrypto) []byte {
-	family := "IP4"
-	if ip.To4() == nil {
-		family = "IP6"
-	}
 	proto := "RTP/AVP"
 	if crypto != nil {
 		proto = "RTP/SAVP"
 	}
+	return renderSDP(ip, sessID, version, nil, 0, audioLine(port, proto, codecs, crypto, dirSendRecv))
+}
+
+func renderSDP(ip net.IP, sessID, version uint64, offered []sdpMedia, audio int, audioMedia string) []byte {
+	family := "IP4"
+	if ip.To4() == nil {
+		family = "IP6"
+	}
 	var b strings.Builder
 	fmt.Fprintf(&b, "v=0\r\no=- %d %d IN %s %s\r\ns=strawgo\r\nc=IN %s %s\r\nt=0 0\r\n", sessID, version, family, ip, family, ip)
+	if len(offered) == 0 {
+		b.WriteString(audioMedia)
+	}
+	for i, m := range offered {
+		if i == audio {
+			b.WriteString(audioMedia)
+			continue
+		}
+		fmt.Fprintf(&b, "m=%s 0 %s %s\r\n", m.media, m.proto, strings.Join(m.formats, " "))
+	}
+	return []byte(b.String())
+}
+
+func audioLine(port int, proto string, codecs []codec, crypto *sdpCrypto, dir direction) string {
+	var b strings.Builder
 	fmt.Fprintf(&b, "m=audio %d %s", port, proto)
 	for _, c := range codecs {
 		fmt.Fprintf(&b, " %d", c.pt)
@@ -165,6 +248,6 @@ func buildSDP(ip net.IP, port int, sessID, version uint64, codecs []codec, crypt
 	if crypto != nil {
 		fmt.Fprintf(&b, "a=crypto:%d %s inline:%s\r\n", crypto.tag, srtpSuite, base64.StdEncoding.EncodeToString(crypto.key))
 	}
-	b.WriteString("a=sendrecv\r\n")
-	return []byte(b.String())
+	fmt.Fprintf(&b, "a=%s\r\n", dir)
+	return b.String()
 }

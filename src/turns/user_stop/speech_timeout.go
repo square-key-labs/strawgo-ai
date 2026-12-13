@@ -24,7 +24,6 @@ type SpeechTimeoutUserTurnStopStrategy struct {
 	vadSpeaking    bool
 	vadStopped     bool
 	finalized      bool
-	source         finalization
 	userSpeechAt   time.Time
 	userSpeechDone bool
 	sttAt          time.Time
@@ -94,7 +93,6 @@ func (s *SpeechTimeoutUserTurnStopStrategy) ShouldStop(frame any) bool {
 	case name == "TranscriptionFrame":
 		s.handleTranscription(frame, now)
 	case name == "TranscriptionFinalizedFrame":
-		s.source.confirmed()
 		s.finalized = true
 		s.sttDone = true
 		s.sttAt = time.Time{}
@@ -113,7 +111,7 @@ func (s *SpeechTimeoutUserTurnStopStrategy) handleTranscription(frame any, now t
 		return
 	}
 	s.hasText = true
-	if s.source.ends(frame) {
+	if !moreRunsFollow(frame) {
 		s.finalized = true
 		s.sttDone = true
 		s.sttAt = time.Time{}

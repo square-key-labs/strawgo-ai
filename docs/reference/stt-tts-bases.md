@@ -145,7 +145,7 @@ The sink is how a streaming provider sends results back. It is safe to call from
 
 | Method | Effect |
 | --- | --- |
-| `Transcript(t Transcript)` | Empty text is ignored, except `Final: true, Finalized: true` answering the `Finalize` the base requested at the end of speech, which pushes a `TranscriptionFinalizedFrame` and records TTFB; a confirmation after the user spoke again pushes nothing. `Final: false` pushes an `InterimTranscriptionFrame`; `Final: true` pushes a `TranscriptionFrame` and records TTFB and usage metrics. |
+| `Transcript(t Transcript)` | Empty text is ignored, except `Final: true, Finalized: true` answering the `Finalize` the base requested at the end of speech, which pushes a `TranscriptionFinalizedFrame` and records TTFB; a confirmation after the user spoke again pushes nothing. `Final: false` pushes an `InterimTranscriptionFrame`; `Final: true` pushes a `TranscriptionFrame` and records TTFB and usage metrics; it keeps `Finalized` only for the first finalized result of the turn, and not for one that answers a `Finalize` after the user spoke again. |
 | `Push(frame frames.Frame, direction frames.FrameDirection)` | Push any other frame, for example `UserStartedSpeakingFrame` from a vendor's own turn detection. A downstream `TranscriptionFrame`, `InterimTranscriptionFrame` or `EagerTranscriptionFrame` goes through the text transforms first. |
 | `Error(err error, fatal bool)` | Push an `ErrorFrame` upstream. Fatal errors cancel the task by default. |
 
@@ -299,7 +299,7 @@ Helpers:
 
 | Helper | Purpose |
 | --- | --- |
-| `MarkdownFilter{}` | A `TextFilter` that strips links, headings (closing `#` runs included), bullets, rules, blockquote markers and emphasis markers. Inline code and backslash-escaped characters (`\_`, `\#`) are kept as written, the escape without its backslash. |
+| `MarkdownFilter{}` | A `TextFilter` that strips links, headings (closing `#` runs included), bullets, rules, blockquote markers and emphasis markers. Inline code and backslash-escaped characters (`\_`, `\#`) are kept as written, the escape without its backslash. A heading needs a space after its `#`s and a blockquote a space after its `>`, so `>= 3`, `#1` and a lone `#` or `>` token are kept. |
 | `transforms.NewVoiceFormatter(opts)` | In `src/utils/text/transforms`: a `TextFilter` that rewrites phone numbers, OTPs and ids, money, dates, percentages, units, acronyms and emails into speakable words for `en-US`, `en-IN` or `hi-IN`. Nothing is on unless you add it. See [Text for speech](../guides/text-for-speech.md). |
 | `SkipWAVHeader(r io.Reader) io.Reader` | Skip a RIFF/WAVE header, if present, so only sample data is read. |
 | `NewReadCloser(r io.Reader, c io.Closer) io.ReadCloser` | Pair a wrapped reader with the original closer. |

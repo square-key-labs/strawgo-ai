@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"net/http"
+	"reflect"
 	"strings"
 	"sync"
 	"time"
@@ -63,9 +64,11 @@ type RealtimeConfig struct {
 }
 
 type prismOutput struct {
-	id    string
-	start time.Time
-	bytes int
+	id     string
+	resp   string
+	start  time.Time
+	bytes  int
+	closed bool
 }
 
 type prismResponse struct {
@@ -74,6 +77,23 @@ type prismResponse struct {
 	results int
 	done    bool
 	run     bool
+	stopped bool
+}
+
+type prismCall struct {
+	call      llm.ToolCall
+	respID    string
+	delivered bool
+	output    string
+	run       bool
+}
+
+type prismRequest struct {
+	kind    string
+	body    map[string]any
+	callID  string
+	target  string
+	settled bool
 }
 
 type RealtimeLLMService struct {
@@ -95,10 +115,13 @@ type RealtimeLLMService struct {
 	historySent     bool
 	opened          bool
 	replyOwed       bool
+	owedBody        map[string]any
 	contentAwaiting bool
 	latest          string
 	responses       map[string]*prismResponse
-	callResponse    map[string]string
+	calls           map[string]*prismCall
+	pending         map[string]*prismRequest
+	transcripts     map[string]string
 	current         *prismOutput
 
 	resampleBuf []byte
@@ -117,7 +140,9 @@ func NewRealtimeLLMService(config RealtimeConfig) *RealtimeLLMService {
 		tools:        config.Tools,
 		interrupt:    !config.NoInterruptOnSpeech,
 		responses:    make(map[string]*prismResponse),
-		callResponse: make(map[string]string),
+		calls:        make(map[string]*prismCall),
+		pending:      make(map[string]*prismRequest),
+		transcripts:  make(map[string]string),
 	}
 	s.BaseProcessor = processors.NewBaseProcessor("RimeRealtime", s)
 	s.out = realtime.NewOutput(s, RealtimeModel, 1)
@@ -176,7 +201,11 @@ func (s *RealtimeLLMService) onDisconnect(error) {
 	s.configured, s.inputReady, s.historySent = false, false, false
 	s.current, s.latest = nil, ""
 	s.responses = make(map[string]*prismResponse)
-	s.callResponse = make(map[string]string)
+	s.pending = make(map[string]*prismRequest)
+	s.transcripts = make(map[string]string)
+	for _, c := range s.calls {
+		c.respID = ""
+	}
 	s.mu.Unlock()
 }
 
@@ -193,6 +222,12 @@ func (s *RealtimeLLMService) HandleFrame(ctx context.Context, frame frames.Frame
 		s.shutdown()
 	case *frames.InterruptionFrame:
 		s.handleInterruption()
+	case *frames.BotStoppedSpeakingFrame:
+		s.mu.Lock()
+		if s.current != nil && s.current.closed {
+			s.current = nil
+		}
+		s.mu.Unlock()
 	case *frames.AudioFrame:
 		s.sendAudio(f)
 		return nil
@@ -219,8 +254,17 @@ func (s *RealtimeLLMService) HandleFrame(ctx context.Context, frame frames.Frame
 	return s.PushFrame(frame, direction)
 }
 
+func newEventID() string {
+	return "evt_" + strings.ReplaceAll(uuid.NewString(), "-", "")
+}
+
 func (s *RealtimeLLMService) request(kind string, body map[string]any) string {
-	id := "evt_" + strings.ReplaceAll(uuid.NewString(), "-", "")
+	id := newEventID()
+	s.send(kind, id, body)
+	return id
+}
+
+func (s *RealtimeLLMService) send(kind, id string, body map[string]any) {
 	msg := make(map[string]any, len(body)+2)
 	for k, v := range body {
 		msg[k] = v
@@ -229,15 +273,11 @@ func (s *RealtimeLLMService) request(kind string, body map[string]any) string {
 	if err := s.socket.WriteJSON(msg); err != nil && err != realtime.ErrNotConnected {
 		logger.Warn("[RimeRealtime] send %s failed: %v", kind, err)
 	}
-	return id
 }
 
 func (s *RealtimeLLMService) sessionSettings() map[string]any {
 	s.mu.Lock()
 	instructions, tools, interrupt := s.instructions, s.tools, s.interrupt
-	if tools.Empty() && s.llmCtx != nil {
-		tools = s.llmCtx.Tools()
-	}
 	s.mu.Unlock()
 	td := s.cfg.TurnDetection
 	turn := map[string]any{"interrupt_response": interrupt}
@@ -379,7 +419,15 @@ func (s *RealtimeLLMService) handleContext(c *llm.Context, direction frames.Fram
 	if answer {
 		s.contentAwaiting = false
 	}
+	tools := c.Tools()
+	newTools := !tools.Empty() && !reflect.DeepEqual(tools, s.tools)
+	if newTools {
+		s.tools = tools
+	}
 	s.mu.Unlock()
+	if newTools {
+		s.request("session.update", map[string]any{"session": map[string]any{"tools": s.toolSettings(tools)}})
+	}
 	if first {
 		s.seedHistory()
 		return
@@ -405,12 +453,43 @@ func (s *RealtimeLLMService) seedHistory() {
 	reply := !s.opened
 	s.opened = true
 	msgs := s.llmCtx.Snapshot().Messages
+	var settled []*prismCall
+	for id, c := range s.calls {
+		if c.respID == "" && c.delivered {
+			delete(s.calls, id)
+			settled = append(settled, c)
+		}
+	}
 	s.mu.Unlock()
+	replayed := map[string]bool{}
 	for _, item := range historyItems(msgs, true) {
+		if item["type"] == "function_call_output" {
+			replayed[item["call_id"].(string)] = true
+		}
 		s.request("conversation.item.create", map[string]any{"item": item})
+	}
+	for _, c := range settled {
+		s.reportOrphan(c, !replayed[c.call.ID])
 	}
 	if reply {
 		s.requestReply(nil)
+	}
+}
+
+func (s *RealtimeLLMService) reportOrphan(c *prismCall, send bool) {
+	if send {
+		args := string(c.call.Arguments)
+		if args == "" {
+			args = "{}"
+		}
+		s.request("conversation.item.create", map[string]any{"item": map[string]any{"type": "function_call", "call_id": c.call.ID, "name": c.call.Name, "arguments": args}})
+		s.request("conversation.item.create", map[string]any{"item": map[string]any{"type": "function_call_output", "call_id": c.call.ID, "output": c.output}})
+	}
+	if c.run {
+		s.requestReply(map[string]any{
+			"metadata":          map[string]any{"prism_cause": "proactive"},
+			"prism_instruction": toolReportInstruction,
+		})
 	}
 }
 
@@ -470,40 +549,76 @@ func historyItems(msgs []llm.Message, complete bool) []map[string]any {
 
 func (s *RealtimeLLMService) requestReply(body map[string]any) {
 	s.mu.Lock()
+	if body == nil {
+		body = s.owedBody
+	}
 	if !s.configured || !s.inputReady {
 		s.replyOwed = true
+		s.owedBody = body
 		s.mu.Unlock()
 		return
 	}
 	s.inputReady = false
 	s.replyOwed = false
+	s.owedBody = nil
 	s.mu.Unlock()
 	if body == nil {
 		body = map[string]any{"metadata": map[string]any{"prism_cause": "proactive"}}
 	}
+	s.createResponse(body, "")
+}
+
+func (s *RealtimeLLMService) createResponse(body map[string]any, callID string) {
 	s.out.MarkRequest()
-	s.request("response.create", map[string]any{"response": body})
+	id := newEventID()
+	s.mu.Lock()
+	s.pending[id] = &prismRequest{kind: "response.create", body: body, callID: callID}
+	s.mu.Unlock()
+	s.send("response.create", id, map[string]any{"response": body})
+}
+
+func reportBody(callID string) map[string]any {
+	return map[string]any{
+		"metadata":          map[string]any{"prism_cause": "proactive"},
+		"prism_instruction": toolReportInstruction,
+		"prism_call_id":     callID,
+	}
 }
 
 func (s *RealtimeLLMService) handleInterruption() {
 	s.fns.Cancel(true)
 	s.mu.Lock()
+	active := s.stopResponsesLocked()
+	item := s.current
+	s.current = nil
+	s.replyOwed = false
+	s.owedBody = nil
+	s.contentAwaiting = false
+	cancels := make([]string, len(active))
+	for i, target := range active {
+		cancels[i] = newEventID()
+		s.pending[cancels[i]] = &prismRequest{kind: "response.cancel", target: target}
+	}
+	s.mu.Unlock()
+	for i, target := range active {
+		s.send("response.cancel", cancels[i], map[string]any{"response_id": target})
+	}
+	s.truncate(item)
+	s.out.Interrupt()
+}
+
+func (s *RealtimeLLMService) stopResponsesLocked() []string {
 	var active []string
 	for id, r := range s.responses {
+		if r.stopped {
+			continue
+		}
+		r.stopped = true
 		if !r.done {
 			active = append(active, id)
 		}
 	}
-	item := s.current
-	s.current = nil
-	s.replyOwed = false
-	s.contentAwaiting = false
-	s.mu.Unlock()
-	for _, id := range active {
-		s.request("response.cancel", map[string]any{"response_id": id})
-	}
-	s.truncate(item)
-	s.out.Interrupt()
+	return active
 }
 
 func (s *RealtimeLLMService) truncate(item *prismOutput) {
@@ -518,55 +633,66 @@ func (s *RealtimeLLMService) truncate(item *prismOutput) {
 }
 
 func (s *RealtimeLLMService) deliverResult(callID, output string, runLLM *bool) {
+	run := runLLM == nil || *runLLM
 	s.mu.Lock()
-	respID, open := s.callResponse[callID]
-	if !open {
+	c, open := s.calls[callID]
+	if !open || c.delivered {
 		s.mu.Unlock()
 		return
 	}
-	delete(s.callResponse, callID)
-	r := s.responses[respID]
+	c.delivered, c.output, c.run = true, output, run
+	if c.respID == "" {
+		ready := s.historySent
+		if ready {
+			delete(s.calls, callID)
+		}
+		s.mu.Unlock()
+		if ready {
+			s.reportOrphan(c, true)
+		}
+		return
+	}
+	delete(s.calls, callID)
+	r := s.responses[c.respID]
 	if r != nil {
 		r.results++
-		if runLLM == nil || *runLLM {
+		if run {
 			r.run = true
 		}
 	}
 	s.mu.Unlock()
 	s.request("conversation.item.create", map[string]any{"item": map[string]any{"type": "function_call_output", "call_id": callID, "output": output}})
-	s.maybeContinue(respID, callID)
+	s.maybeContinue(c.respID, callID)
 }
 
 func (s *RealtimeLLMService) maybeContinue(respID, callID string) {
 	s.mu.Lock()
 	r := s.responses[respID]
-	if r == nil || !r.done || r.results < len(r.calls) || !r.run {
+	if r == nil || !r.done || r.results < len(r.calls) {
 		s.mu.Unlock()
 		return
 	}
 	delete(s.responses, respID)
-	superseded := s.latest != respID
+	superseded := r.stopped || s.latest != respID
 	s.mu.Unlock()
-	if superseded {
-		s.requestReply(map[string]any{
-			"metadata":          map[string]any{"prism_cause": "proactive"},
-			"prism_instruction": toolReportInstruction,
-			"prism_call_id":     callID,
-		})
+	if !r.run {
 		return
 	}
-	s.out.MarkRequest()
-	s.request("response.create", map[string]any{"response": map[string]any{"metadata": map[string]any{
+	if superseded {
+		s.requestReply(reportBody(callID))
+		return
+	}
+	s.createResponse(map[string]any{"metadata": map[string]any{
 		"prism_cause":              "tool_continuation",
 		"prism_parent_response_id": respID,
-	}}})
+	}}, callID)
 }
 
 type prismEvent struct {
 	Type         string  `json:"type"`
 	RequestID    string  `json:"prism_request_event_id"`
 	Delta        string  `json:"delta"`
-	Transcript   string  `json:"transcript"`
+	Transcript   *string `json:"transcript"`
 	ItemID       string  `json:"item_id"`
 	ResponseID   string  `json:"response_id"`
 	CallID       string  `json:"call_id"`
@@ -589,11 +715,17 @@ type prismEvent struct {
 			TotalTokens  int `json:"total_tokens"`
 		} `json:"usage"`
 	} `json:"response"`
-	Error *struct {
-		Code    string `json:"code"`
-		Message string `json:"message"`
-		Scope   string `json:"scope"`
-	} `json:"error"`
+	Error *prismError `json:"error"`
+}
+
+type prismError struct {
+	Code    string `json:"code"`
+	Message string `json:"message"`
+	Scope   string `json:"scope"`
+	Owner   *struct {
+		EventID string   `json:"event_id"`
+		CallIDs []string `json:"call_ids"`
+	} `json:"owner"`
 }
 
 func (s *RealtimeLLMService) onMessage(data []byte) {
@@ -630,10 +762,12 @@ func (s *RealtimeLLMService) onMessage(data []byte) {
 	case "input_audio_buffer.speech_started":
 		s.mu.Lock()
 		s.inputReady = false
+		s.latest = ""
 		interrupt := s.interrupt
 		item := s.current
 		if interrupt {
 			s.current = nil
+			s.stopResponsesLocked()
 		}
 		s.mu.Unlock()
 		wasSpeaking := s.out.Speaking()
@@ -649,12 +783,34 @@ func (s *RealtimeLLMService) onMessage(data []byte) {
 		s.out.MarkRequest()
 		s.broadcast(func() frames.Frame { return frames.NewUserStoppedSpeakingFrame() })
 	case "conversation.item.input_audio_transcription.delta":
-		if ev.Delta != "" {
-			_ = s.PushFrame(frames.NewInterimTranscriptionFrame(ev.Delta, ""), frames.Upstream)
+		s.mu.Lock()
+		text := s.transcripts[ev.ItemID] + ev.Delta
+		if ev.Transcript != nil {
+			text = *ev.Transcript
+		}
+		if len(s.transcripts) < 128 || s.transcripts[ev.ItemID] != "" {
+			s.transcripts[ev.ItemID] = text
+		}
+		s.mu.Unlock()
+		if text != "" {
+			_ = s.PushFrame(frames.NewInterimTranscriptionFrame(text, ""), frames.Upstream)
 		}
 	case "conversation.item.input_audio_transcription.completed":
-		if t := strings.TrimSpace(ev.Transcript); t != "" {
+		s.mu.Lock()
+		delete(s.transcripts, ev.ItemID)
+		s.mu.Unlock()
+		if ev.Transcript == nil {
+			return
+		}
+		if t := strings.TrimSpace(*ev.Transcript); t != "" {
 			_ = s.PushFrame(frames.NewTranscriptionFrame(t, true), frames.Upstream)
+		}
+	case "conversation.item.input_audio_transcription.failed":
+		s.mu.Lock()
+		delete(s.transcripts, ev.ItemID)
+		s.mu.Unlock()
+		if ev.Error != nil {
+			_ = s.PushError("Rime Realtime transcription failed", fmt.Errorf("%s: %s", ev.Error.Code, ev.Error.Message), false)
 		}
 	case "response.created":
 		if ev.Response == nil {
@@ -663,8 +819,15 @@ func (s *RealtimeLLMService) onMessage(data []byte) {
 		s.mu.Lock()
 		s.inputReady = false
 		s.replyOwed = false
+		s.owedBody = nil
 		s.contentAwaiting = false
 		s.latest = ev.Response.ID
+		delete(s.pending, ev.RequestID)
+		for id, p := range s.pending {
+			if p.settled {
+				delete(s.pending, id)
+			}
+		}
 		s.responses[ev.Response.ID] = &prismResponse{id: ev.Response.ID, calls: map[string]bool{}}
 		s.mu.Unlock()
 		s.out.BeginResponse()
@@ -673,7 +836,9 @@ func (s *RealtimeLLMService) onMessage(data []byte) {
 			return
 		}
 		s.mu.Lock()
-		s.current = &prismOutput{id: ev.Item.ID, start: time.Now()}
+		if s.live(ev.ResponseID) {
+			s.current = &prismOutput{id: ev.Item.ID, resp: ev.ResponseID, start: time.Now()}
+		}
 		s.mu.Unlock()
 	case "response.audio.delta":
 		audio, err := base64.StdEncoding.DecodeString(ev.Delta)
@@ -681,14 +846,24 @@ func (s *RealtimeLLMService) onMessage(data []byte) {
 			return
 		}
 		s.mu.Lock()
-		if s.current == nil || s.current.id != ev.ItemID {
-			s.current = &prismOutput{id: ev.ItemID, start: time.Now()}
+		live := s.live(ev.ResponseID)
+		if live {
+			if s.current == nil || s.current.id != ev.ItemID {
+				s.current = &prismOutput{id: ev.ItemID, resp: ev.ResponseID, start: time.Now()}
+			}
+			s.current.bytes += len(audio)
 		}
-		s.current.bytes += len(audio)
 		s.mu.Unlock()
-		s.out.Audio(audio, realtimeOutputRate, "linear16")
+		if live {
+			s.out.Audio(audio, realtimeOutputRate, "linear16")
+		}
 	case "response.text.delta":
-		s.out.Text(ev.Delta, true)
+		s.mu.Lock()
+		live := s.live(ev.ResponseID)
+		s.mu.Unlock()
+		if live {
+			s.out.Text(ev.Delta, true)
+		}
 	case "response.function_call_arguments.done":
 		s.handleFunctionCall(ev)
 	case "response.done":
@@ -710,21 +885,22 @@ func (s *RealtimeLLMService) handleFunctionCall(ev prismEvent) {
 	if ev.CallID == "" {
 		return
 	}
-	s.mu.Lock()
-	r := s.responses[ev.ResponseID]
-	if r == nil || r.calls[ev.CallID] {
-		s.mu.Unlock()
-		return
-	}
-	r.calls[ev.CallID] = true
-	s.callResponse[ev.CallID] = ev.ResponseID
-	c := s.llmCtx
-	s.mu.Unlock()
 	args := []byte(ev.Arguments)
 	if strings.TrimSpace(ev.Arguments) == "" {
 		args = []byte("{}")
 	}
-	s.fns.Dispatch(c, []llm.ToolCall{{ID: ev.CallID, Name: ev.Name, Arguments: args}}, func(o realtime.Outcome) {
+	call := llm.ToolCall{ID: ev.CallID, Name: ev.Name, Arguments: args}
+	s.mu.Lock()
+	r := s.responses[ev.ResponseID]
+	if r == nil || r.stopped || r.calls[ev.CallID] {
+		s.mu.Unlock()
+		return
+	}
+	r.calls[ev.CallID] = true
+	s.calls[ev.CallID] = &prismCall{call: call, respID: ev.ResponseID}
+	c := s.llmCtx
+	s.mu.Unlock()
+	s.fns.Dispatch(c, []llm.ToolCall{call}, func(o realtime.Outcome) {
 		if o.Cancelled {
 			no := false
 			s.deliverResult(o.Call.ID, "CANCELLED", &no)
@@ -744,6 +920,14 @@ func (s *RealtimeLLMService) handleResponseDone(ev prismEvent) {
 	}
 	s.out.End(usage)
 	s.mu.Lock()
+	if s.current != nil && s.current.resp == ev.Response.ID {
+		s.current.closed = true
+	}
+	for _, p := range s.pending {
+		if p.kind == "response.cancel" && p.target == ev.Response.ID {
+			p.settled = true
+		}
+	}
 	r := s.responses[ev.Response.ID]
 	var last string
 	if r != nil {
@@ -768,24 +952,58 @@ func (s *RealtimeLLMService) handleResponseDone(ev prismEvent) {
 	}
 }
 
+func (s *RealtimeLLMService) live(respID string) bool {
+	r := s.responses[respID]
+	return r != nil && !r.stopped
+}
+
 func (s *RealtimeLLMService) handleError(ev prismEvent) {
-	if ev.Error == nil {
+	e := ev.Error
+	if e == nil {
 		return
 	}
-	switch ev.Error.Code {
-	case "typed_turn_busy", "instructions_busy", "proactive_unavailable":
-		s.mu.Lock()
-		s.inputReady = false
-		s.replyOwed = true
-		s.mu.Unlock()
-		return
-	case "tool_continuation_unavailable":
-		s.requestReply(map[string]any{
-			"metadata":          map[string]any{"prism_cause": "proactive"},
-			"prism_instruction": toolReportInstruction,
-		})
+	err := fmt.Errorf("%s: %s", e.Code, e.Message)
+	if e.Owner == nil || e.Owner.EventID == "" {
+		if e.Scope != "session" && e.Code == "tool_result_timeout" && e.Owner != nil && s.callsRunning(e.Owner.CallIDs) {
+			logger.Debug("[RimeRealtime] %v", err)
+			return
+		}
+		_ = s.PushError("Rime Realtime API error", err, e.Scope == "session")
 		return
 	}
-	err := fmt.Errorf("%s: %s", ev.Error.Code, ev.Error.Message)
-	_ = s.PushError("Rime Realtime API error", err, ev.Error.Scope == "session")
+	s.mu.Lock()
+	p := s.pending[e.Owner.EventID]
+	delete(s.pending, e.Owner.EventID)
+	s.mu.Unlock()
+	if p != nil && p.settled && e.Scope != "session" {
+		return
+	}
+	if p != nil && p.kind == "response.create" && e.Scope == "event" {
+		switch e.Code {
+		case "typed_turn_busy", "instructions_busy", "proactive_unavailable":
+			s.mu.Lock()
+			s.inputReady = false
+			s.replyOwed = true
+			if s.owedBody == nil {
+				s.owedBody = p.body
+			}
+			s.mu.Unlock()
+			return
+		case "tool_continuation_unavailable":
+			s.requestReply(reportBody(p.callID))
+			return
+		}
+	}
+	_ = s.PushError("Rime Realtime API error", err, e.Scope != "event")
+}
+
+func (s *RealtimeLLMService) callsRunning(ids []string) bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	for _, id := range ids {
+		if c, ok := s.calls[id]; ok && !c.delivered {
+			return true
+		}
+	}
+	return false
 }

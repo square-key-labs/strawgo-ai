@@ -40,7 +40,11 @@ func llmBaseURL(cfg LLMConfig) string {
 	if cfg.BaseURL != "" {
 		return cfg.BaseURL
 	}
-	if slices.Contains(v1Models, cfg.Model) {
+	model := cfg.Model
+	if model == "" {
+		model = cfg.Settings.Model
+	}
+	if slices.Contains(v1Models, model) {
 		return DefaultLLMAPIURL + "/v1"
 	}
 	return DefaultLLMAPIURL + "/v2"

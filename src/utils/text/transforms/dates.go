@@ -51,15 +51,19 @@ func (l *Locale) spokenDate(ys, ms, ds string, end int) (string, int, bool) {
 		}
 		dayText = strconv.Itoa(d) + suffix
 	}
-	yearText := l.Cardinal(uint64(y))
+	return strings.NewReplacer("{month}", l.Months[mo-1], "{day}", dayText, "{year}", l.year(y)).Replace(l.DateLayout), end, true
+}
+
+func (l *Locale) year(y int) string {
+	text := l.Cardinal(uint64(y))
 	if l.EnglishYears {
-		yearText = l.englishYear(y)
+		text = l.englishYear(y)
 	}
 	if high, low := y/100, y%100; l.HundredYears && high%10 != 0 && high < 100 {
-		yearText = l.Below100[high] + " " + l.Hundred
+		text = l.Below100[high] + " " + l.Hundred
 		if low > 0 {
-			yearText += " " + l.Below100[low]
+			text += " " + l.Below100[low]
 		}
 	}
-	return strings.NewReplacer("{month}", l.Months[mo-1], "{day}", dayText, "{year}", yearText).Replace(l.DateLayout), end, true
+	return text
 }

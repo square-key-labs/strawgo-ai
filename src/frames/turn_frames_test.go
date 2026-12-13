@@ -124,7 +124,7 @@ func TestErrorCategoryPermanence(t *testing.T) {
 	permanent := map[ErrorCategory]bool{
 		ErrorCategoryAuthentication:  true,
 		ErrorCategoryAuthorization:   true,
-		ErrorCategoryQuota:           false,
+		ErrorCategoryQuota:           true,
 		ErrorCategoryConfiguration:   true,
 		ErrorCategoryInvalidRequest:  false,
 		ErrorCategoryRateLimit:       false,

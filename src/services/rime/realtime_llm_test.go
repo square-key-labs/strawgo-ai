@@ -402,3 +402,313 @@ func TestRimeRealtimeAppendedMessagesAnsweredWhenContextComesBack(t *testing.T) 
 	h.frame(t, frames.NewLLMContextFrame(c), frames.Upstream)
 	h.server.next("response.create")
 }
+
+func drain(c *prismCollector) {
+	for {
+		select {
+		case <-c.ch:
+		default:
+			return
+		}
+	}
+}
+
+func audioDelta(resp, item string, n int) map[string]any {
+	return map[string]any{"type": "response.audio.delta", "response_id": resp, "item_id": item, "output_index": 0, "content_index": 0, "delta": base64.StdEncoding.EncodeToString(make([]byte, n))}
+}
+
+func noFrame[T frames.Frame](t *testing.T, c *prismCollector, within time.Duration, what string) {
+	t.Helper()
+	deadline := time.After(within)
+	for {
+		select {
+		case f := <-c.ch:
+			if _, ok := f.(T); ok {
+				t.Fatalf("%s: got %T", what, f)
+			}
+		case <-deadline:
+			return
+		}
+	}
+}
+
+func TestRimeRealtimeStaleAudioAfterInterruptionFrame(t *testing.T) {
+	h := newPrismHarness(t, RealtimeConfig{APIKey: "k"})
+	h.server.send(map[string]any{"type": "response.created", "response": map[string]any{"id": "resp_1"}})
+	h.server.send(map[string]any{"type": "response.output_item.added", "response_id": "resp_1", "output_index": 0, "item": map[string]any{"type": "message", "id": "item_1"}})
+	h.server.send(audioDelta("resp_1", "item_1", 4800))
+	waitFrame[*frames.TTSAudioFrame](t, h.down, nil)
+	h.frame(t, frames.NewInterruptionFrame(), frames.Downstream)
+	h.server.next("response.cancel")
+	h.server.next("conversation.item.truncate")
+	drain(h.down)
+	h.server.send(audioDelta("resp_1", "item_1", 4800))
+	h.server.send(map[string]any{"type": "response.text.delta", "response_id": "resp_1", "item_id": "item_1", "output_index": 0, "content_index": 0, "delta": "stale"})
+	noFrame[*frames.TTSAudioFrame](t, h.down, 300*time.Millisecond, "audio of cancelled response after interruption")
+}
+
+func TestRimeRealtimeStaleAudioAfterSpeechStarted(t *testing.T) {
+	h := newPrismHarness(t, RealtimeConfig{APIKey: "k"})
+	h.server.send(map[string]any{"type": "response.created", "response": map[string]any{"id": "resp_1"}})
+	h.server.send(map[string]any{"type": "response.output_item.added", "response_id": "resp_1", "output_index": 0, "item": map[string]any{"type": "message", "id": "item_1"}})
+	h.server.send(audioDelta("resp_1", "item_1", 4800))
+	waitFrame[*frames.TTSAudioFrame](t, h.down, nil)
+	h.server.send(map[string]any{"type": "input_audio_buffer.speech_started", "item_id": "u1", "audio_start_ms": 0})
+	waitFrame[*frames.UserStartedSpeakingFrame](t, h.down, nil)
+	drain(h.down)
+	h.server.send(audioDelta("resp_1", "item_1", 4800))
+	noFrame[*frames.TTSAudioFrame](t, h.down, 300*time.Millisecond, "audio of interrupted response after speech_started")
+}
+
+func TestRimeRealtimeToolCallOfInterruptedResponseStillRuns(t *testing.T) {
+	h := newPrismHarness(t, RealtimeConfig{APIKey: "k"})
+	ran := make(chan struct{}, 1)
+	h.svc.RegisterFunction("transfer", func(ctx context.Context, p llm.FunctionCallParams) (llm.FunctionResult, error) {
+		ran <- struct{}{}
+		return llm.FunctionResult{Value: "ok"}, nil
+	})
+	h.server.send(map[string]any{"type": "response.created", "response": map[string]any{"id": "resp_1"}})
+	waitFrame[*frames.LLMFullResponseStartFrame](t, h.down, nil)
+	h.frame(t, frames.NewInterruptionFrame(), frames.Downstream)
+	h.server.next("response.cancel")
+	h.server.send(map[string]any{"type": "response.function_call_arguments.done", "response_id": "resp_1", "item_id": "fc_1", "call_id": "call_1", "name": "transfer", "arguments": `{}`})
+	select {
+	case <-ran:
+		t.Fatal("tool call from a response cancelled by interruption was executed")
+	case <-time.After(300 * time.Millisecond):
+	}
+}
+
+func TestRimeRealtimeContextToolsAfterSetupNeverSent(t *testing.T) {
+	h := newPrismHarness(t, RealtimeConfig{APIKey: "k"})
+	c := llm.NewContext(llm.User("hi"))
+	c.SetTools(llm.Tools{Functions: []llm.FunctionSchema{{Name: "weather", Description: "w"}}})
+	h.frame(t, frames.NewLLMContextFrame(c), frames.Downstream)
+	deadline := time.After(500 * time.Millisecond)
+	for {
+		select {
+		case m := <-h.server.msgs:
+			if m["type"] == "session.update" {
+				if tools, _ := m["session"].(map[string]any)["tools"].([]any); len(tools) == 1 {
+					return
+				}
+			}
+		case <-deadline:
+			t.Fatalf("context tools never sent to Prism; setup tools were %v", h.setupEvent["session"].(map[string]any)["tools"])
+		}
+	}
+}
+
+func (h *prismHarness) reconnect(t *testing.T) {
+	t.Helper()
+	h.server.mu.Lock()
+	old := h.server.conn
+	h.server.mu.Unlock()
+	_ = old.Close()
+	select {
+	case <-h.server.open:
+	case <-time.After(3 * time.Second):
+		t.Fatal("no reconnect")
+	}
+	drainMsgs(h.server)
+	h.server.send(map[string]any{"type": "session.created", "event_id": "e0", "session": map[string]any{"id": "sess_2"}})
+	setup := h.server.next("session.update")
+	h.server.send(map[string]any{"type": "session.updated", "prism_request_event_id": setup["event_id"], "session": map[string]any{"id": "sess_2"}})
+}
+
+func drainMsgs(p *prismServer) {
+	for {
+		select {
+		case <-p.msgs:
+		default:
+			return
+		}
+	}
+}
+
+func TestRimeRealtimeReconnectLosesInFlightToolResult(t *testing.T) {
+	h := newPrismHarness(t, RealtimeConfig{APIKey: "k"})
+	c := llm.NewContext(llm.User("weather?"))
+	h.frame(t, frames.NewLLMContextFrame(c), frames.Downstream)
+	release := make(chan struct{})
+	h.svc.RegisterFunction("weather", func(ctx context.Context, p llm.FunctionCallParams) (llm.FunctionResult, error) {
+		<-release
+		return llm.FunctionResult{Value: "sunny"}, nil
+	})
+	h.server.send(map[string]any{"type": "response.created", "response": map[string]any{"id": "resp_1"}})
+	h.server.send(map[string]any{"type": "response.function_call_arguments.done", "response_id": "resp_1", "item_id": "fc_1", "call_id": "call_1", "name": "weather", "arguments": `{}`})
+	waitFrame[*frames.FunctionCallInProgressFrame](t, h.down, nil)
+	c.Add(llm.ToolCalls(llm.ToolCallPart{ID: "call_1", Name: "weather", Arguments: []byte(`{}`)}))
+	h.reconnect(t)
+	h.server.next("conversation.item.create")
+	time.Sleep(100 * time.Millisecond)
+	close(release)
+	waitFrame[*frames.FunctionCallResultFrame](t, h.down, nil)
+	c.Add(llm.ToolResult("call_1", "weather", "sunny"))
+	h.frame(t, frames.NewLLMContextFrame(c), frames.Upstream)
+	h.server.send(map[string]any{"type": "prism.typed_input.ready"})
+	deadline := time.After(700 * time.Millisecond)
+	var seen []any
+	for {
+		select {
+		case m := <-h.server.msgs:
+			seen = append(seen, m["type"])
+			if m["type"] == "conversation.item.create" {
+				it := m["item"].(map[string]any)
+				seen = append(seen, it["type"])
+				if it["type"] == "function_call_output" {
+					t.Logf("sent: %v", seen)
+					return
+				}
+			}
+		case <-deadline:
+			t.Fatalf("tool result finished after reconnect never reached the new session and no reply was requested; client sent %v", seen)
+		}
+	}
+}
+
+func TestRimeRealtimeReconnectReplay(t *testing.T) {
+	h := newPrismHarness(t, RealtimeConfig{APIKey: "k"})
+	c := llm.NewContext(llm.System("sys"), llm.User("hi"))
+	h.frame(t, frames.NewLLMContextFrame(c), frames.Downstream)
+	h.server.next("conversation.item.create")
+	h.server.next("conversation.item.create")
+	h.frame(t, frames.NewLLMMessagesAppendFrame([]llm.Message{llm.User("extra")}, true), frames.Downstream)
+	h.server.next("conversation.item.create")
+	c.Add(llm.User("extra"))
+	h.reconnect(t)
+	var texts []any
+	deadline := time.After(400 * time.Millisecond)
+loop:
+	for {
+		select {
+		case m := <-h.server.msgs:
+			if m["type"] == "conversation.item.create" {
+				texts = append(texts, m["item"].(map[string]any)["text"])
+			} else {
+				texts = append(texts, "<"+m["type"].(string)+">")
+			}
+		case <-deadline:
+			break loop
+		}
+	}
+	t.Logf("replayed after reconnect: %v", texts)
+	if len(texts) != 3 {
+		t.Fatalf("replay = %v", texts)
+	}
+}
+
+func TestRimeRealtimeContinuationAfterSpeechStarted(t *testing.T) {
+	h := newPrismHarness(t, RealtimeConfig{APIKey: "k", NoInterruptOnSpeech: true})
+	h.frame(t, frames.NewLLMContextFrame(llm.NewContext(llm.User("weather?"))), frames.Downstream)
+	release := make(chan struct{})
+	h.svc.RegisterFunction("weather", func(ctx context.Context, p llm.FunctionCallParams) (llm.FunctionResult, error) {
+		<-release
+		return llm.FunctionResult{Value: "sunny"}, nil
+	})
+	h.server.send(map[string]any{"type": "response.created", "response": map[string]any{"id": "resp_1"}})
+	h.server.send(map[string]any{"type": "response.function_call_arguments.done", "response_id": "resp_1", "item_id": "fc_1", "call_id": "call_1", "name": "weather", "arguments": `{}`})
+	h.server.send(map[string]any{"type": "response.done", "response": map[string]any{"id": "resp_1", "status": "completed"}})
+	h.server.send(map[string]any{"type": "input_audio_buffer.speech_started", "item_id": "u1", "audio_start_ms": 0})
+	waitFrame[*frames.UserStartedSpeakingFrame](t, h.down, nil)
+	close(release)
+	h.server.next("conversation.item.create")
+	h.server.none("response.create", 150*time.Millisecond)
+	h.server.send(map[string]any{"type": "prism.typed_input.ready"})
+	create := h.server.next("response.create")["response"].(map[string]any)
+	if create["metadata"].(map[string]any)["prism_cause"] != "proactive" || create["prism_call_id"] != "call_1" || create["prism_instruction"] != toolReportInstruction {
+		t.Fatalf("report = %v", create)
+	}
+}
+
+func TestRimeRealtimeInterimTranscriptIsCumulative(t *testing.T) {
+	h := newPrismHarness(t, RealtimeConfig{APIKey: "k"})
+	h.server.send(map[string]any{"type": "conversation.item.input_audio_transcription.delta", "item_id": "u1", "delta": "book a "})
+	h.server.send(map[string]any{"type": "conversation.item.input_audio_transcription.delta", "item_id": "u1", "delta": "table"})
+	waitFrame[*frames.InterimTranscriptionFrame](t, h.up, nil)
+	f := waitFrame[*frames.InterimTranscriptionFrame](t, h.up, nil)
+	if f.Text != "book a table" {
+		t.Fatalf("second interim = %q, upstream pipecat emits cumulative %q", f.Text, "book a table")
+	}
+}
+
+func TestRimeRealtimeInterimTranscriptUsesFullTranscript(t *testing.T) {
+	h := newPrismHarness(t, RealtimeConfig{APIKey: "k"})
+	h.server.send(map[string]any{"type": "conversation.item.input_audio_transcription.delta", "item_id": "u1", "delta": "", "transcript": "book a table"})
+	deadline := time.After(300 * time.Millisecond)
+	for {
+		select {
+		case f := <-h.up.ch:
+			if it, ok := f.(*frames.InterimTranscriptionFrame); ok && it.Text == "book a table" {
+				return
+			}
+		case <-deadline:
+			t.Fatal("revision carrying full transcript with empty delta produced no interim frame")
+		}
+	}
+}
+
+func TestRimeRealtimeStaleTruncateAfterFinishedReply(t *testing.T) {
+	h := newPrismHarness(t, RealtimeConfig{APIKey: "k"})
+	h.server.send(map[string]any{"type": "response.created", "response": map[string]any{"id": "resp_1"}})
+	h.server.send(map[string]any{"type": "response.output_item.added", "response_id": "resp_1", "output_index": 0, "item": map[string]any{"type": "message", "id": "item_1"}})
+	h.server.send(audioDelta("resp_1", "item_1", 480))
+	h.server.send(map[string]any{"type": "response.done", "response": map[string]any{"id": "resp_1", "status": "completed"}})
+	waitFrame[*frames.LLMFullResponseEndFrame](t, h.down, nil)
+	time.Sleep(200 * time.Millisecond)
+	h.frame(t, frames.NewBotStoppedSpeakingFrame(), frames.Upstream)
+	h.server.send(map[string]any{"type": "input_audio_buffer.speech_started", "item_id": "u1", "audio_start_ms": 0})
+	h.server.none("conversation.item.truncate", 300*time.Millisecond)
+}
+
+func TestRimeRealtimeResponsesLeakWhenRunLLMFalse(t *testing.T) {
+	h := newPrismHarness(t, RealtimeConfig{APIKey: "k"})
+	no := false
+	h.svc.RegisterFunction("log", func(ctx context.Context, p llm.FunctionCallParams) (llm.FunctionResult, error) {
+		return llm.FunctionResult{Value: "ok", RunLLM: &no}, nil
+	})
+	for i := 0; i < 5; i++ {
+		id := string(rune('a' + i))
+		h.server.send(map[string]any{"type": "response.created", "response": map[string]any{"id": "resp_" + id}})
+		h.server.send(map[string]any{"type": "response.function_call_arguments.done", "response_id": "resp_" + id, "item_id": "fc", "call_id": "call_" + id, "name": "log", "arguments": `{}`})
+		h.server.send(map[string]any{"type": "response.done", "response": map[string]any{"id": "resp_" + id, "status": "completed"}})
+	}
+	time.Sleep(300 * time.Millisecond)
+	h.svc.mu.Lock()
+	n := len(h.svc.responses)
+	h.svc.mu.Unlock()
+	if n != 0 {
+		t.Fatalf("%d finished responses retained forever (run_llm=false rounds never deleted)", n)
+	}
+}
+
+func TestRimeRealtimeCorrelatedCancelRefusalPushedAsError(t *testing.T) {
+	h := newPrismHarness(t, RealtimeConfig{APIKey: "k"})
+	h.server.send(map[string]any{"type": "response.created", "response": map[string]any{"id": "resp_1"}})
+	waitFrame[*frames.LLMFullResponseStartFrame](t, h.down, nil)
+	h.frame(t, frames.NewInterruptionFrame(), frames.Downstream)
+	cancel := h.server.next("response.cancel")
+	h.server.send(map[string]any{"type": "response.done", "response": map[string]any{"id": "resp_1", "status": "completed"}})
+	h.server.send(map[string]any{"type": "error", "error": map[string]any{"code": "response_not_active", "message": "already done", "scope": "event", "owner": map[string]any{"event_id": cancel["event_id"]}}})
+	noFrame[*frames.ErrorFrame](t, h.up, 300*time.Millisecond, "refusal of a cancel that lost the race with response.done")
+}
+
+func TestRimeRealtimeRefusedContinuationReportsTheCall(t *testing.T) {
+	h := newPrismHarness(t, RealtimeConfig{APIKey: "k"})
+	h.frame(t, frames.NewLLMContextFrame(llm.NewContext(llm.User("weather?"))), frames.Downstream)
+	h.svc.RegisterFunction("weather", func(ctx context.Context, p llm.FunctionCallParams) (llm.FunctionResult, error) {
+		return llm.FunctionResult{Value: "sunny"}, nil
+	})
+	h.server.send(map[string]any{"type": "response.created", "response": map[string]any{"id": "resp_1"}})
+	h.server.send(map[string]any{"type": "response.function_call_arguments.done", "response_id": "resp_1", "item_id": "fc_1", "call_id": "call_1", "name": "weather", "arguments": `{}`})
+	waitFrame[*frames.FunctionCallResultFrame](t, h.down, nil)
+	h.server.send(map[string]any{"type": "response.done", "response": map[string]any{"id": "resp_1", "status": "completed"}})
+	cont := h.server.next("response.create")
+	h.server.send(map[string]any{"type": "error", "error": map[string]any{"code": "tool_continuation_unavailable", "message": "no", "scope": "event", "owner": map[string]any{"event_id": cont["event_id"]}}})
+	h.server.send(map[string]any{"type": "prism.typed_input.ready"})
+	create := h.server.next("response.create")["response"].(map[string]any)
+	if create["metadata"].(map[string]any)["prism_cause"] != "proactive" || create["prism_call_id"] != "call_1" {
+		t.Fatalf("fallback = %v", create)
+	}
+	noFrame[*frames.ErrorFrame](t, h.up, 150*time.Millisecond, "refused continuation")
+}

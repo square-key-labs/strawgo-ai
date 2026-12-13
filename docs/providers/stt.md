@@ -619,7 +619,7 @@ Soniox real-time transcription over a websocket. Conventional key variable: `SON
 | `ClientReferenceID` | `string` | none | |
 | `DisableVADForceTurnEndpoint` | `bool` | false | When false, the pipeline's VAD forces Soniox to end the turn. When true, Soniox's own endpoint detection decides and the service pushes its own turn strategies. |
 | `DisableInterruptions` | `bool` | false | With Soniox endpointing, caller speech does not interrupt the bot. |
-| `EnableReconnect` | `bool` | false | Use [Soniox stream reconnect](https://docs.soniox.com/stt/rt/stream-reconnect): a dropped connection resumes the same stream, resending the audio Soniox is missing, so no audio or transcript is lost. Soniox bills the up to 20 s a dropped stream waits for the reconnect. If Soniox refuses or the window closes, a fresh stream starts. |
+| `EnableReconnect` | `bool` | false | Use [Soniox stream reconnect](https://docs.soniox.com/stt/rt/stream-reconnect): a dropped connection resumes the same stream, resending the audio Soniox is missing in order, so no audio or transcript is lost. Soniox bills the up to 20 s a dropped stream waits for the reconnect. If Soniox refuses or the window closes, a fresh stream starts. |
 
 ```go
 func newSoniox() *soniox.STTService {

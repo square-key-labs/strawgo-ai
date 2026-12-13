@@ -101,3 +101,11 @@ func TestSarvamLLMReasoningDefaults(t *testing.T) {
 		})
 	}
 }
+
+func TestSarvamLLMV1ModelFromSettings(t *testing.T) {
+	cfg := LLMConfig{APIKey: "k", Settings: llm.Settings{Model: "sarvam-105b-conversations"}}
+	pcfg, settings, _ := resolveLLM(cfg)
+	if pcfg.BaseURL != "https://api.sarvam.ai/v1" || settings.Model != "sarvam-105b-conversations" {
+		t.Fatalf("base URL %q for model %q", pcfg.BaseURL, settings.Model)
+	}
+}

@@ -120,17 +120,14 @@ func TestTurnAnalyzerStopStrategyWaitsForTheFinalizedSpeakerRun(t *testing.T) {
 	}
 }
 
-func TestTurnAnalyzerStopStrategyIgnoresUnfinalizedTranscriptOnceSourceFinalizes(t *testing.T) {
+func TestTurnAnalyzerStopStrategyAnalyzesUnfinalizedFinalsAfterAFinalizedTurn(t *testing.T) {
 	mock := &mockTurnAnalyzer{state: turn.TurnComplete}
 	strategy := user_stop.NewTurnAnalyzerUserTurnStopStrategy(mock)
-	if !strategy.ShouldStop(finalizedTranscript("first")) {
+	if !strategy.ShouldStop(finalizedTranscript("turn one")) {
 		t.Fatalf("expected the finalized transcript to end the first turn")
 	}
 	strategy.Reset()
-	if strategy.ShouldStop(frames.NewTranscriptionFrame("second", true)) {
-		t.Fatalf("expected an unfinalized transcript to leave the turn open")
-	}
-	if !strategy.ShouldStop(frames.NewTranscriptionFinalizedFrame()) {
-		t.Fatalf("expected the finalization to end the second turn")
+	if !strategy.ShouldStop(frames.NewTranscriptionFrame("yes", true)) {
+		t.Fatalf("expected an unfinalized final transcript to be analyzed")
 	}
 }

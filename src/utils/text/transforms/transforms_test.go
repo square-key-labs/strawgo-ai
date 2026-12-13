@@ -1137,7 +1137,7 @@ func TestNumbersMinusGroupingAndDots(t *testing.T) {
 		{"version 1.2.3", "version 1.2.3"},
 	})
 	run(t, "no cutoff", ExpandNumbers(EnUS, 0), []tcase{
-		{"5-10", "five-ten"},
+		{"5-10", "five to ten"},
 		{"10 - 5", "ten - five"},
 		{"COVID-19", "COVID-nineteen"},
 		{"555-1234", "five hundred and fifty-five-one thousand, two hundred and thirty-four"},
@@ -1186,4 +1186,286 @@ func TestVoiceFormatterUpstreamCases(t *testing.T) {
 	numbers := DefaultVoiceFormatterOptions(EnUS)
 	numbers.ExpandNumbers = true
 	run(t, "numbers", format(numbers), []tcase{{"Population is 1,00,000.", "Population is one hundred thousand."}})
+}
+
+func formatterFor(t *testing.T, loc *Locale, numbers bool) *Chain {
+	t.Helper()
+	o := DefaultVoiceFormatterOptions(loc)
+	o.ExpandNumbers = numbers
+	f, err := NewVoiceFormatter(o)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return f
+}
+
+func TestDotBeforeDigitsAfterWordIsNotADecimal(t *testing.T) {
+	run(t, "en-IN numbers", formatterFor(t, EnIN, true), []tcase{
+		{"No.5 road", "No.five road"},
+		{"Room no.12", "Room no.twelve"},
+		{"wait...5 minutes", "wait...five minutes"},
+		{"see pg.45", "see pg.forty-five"},
+		{"approx.5 km", "approx.five kilometers"},
+		{"wait...5 km", "wait...five kilometers"},
+	})
+	run(t, "en-IN", formatterFor(t, EnIN, false), []tcase{
+		{"approx.5% off", "approx.five percent off"},
+		{"wait...5% off", "wait...five percent off"},
+		{"5 % and ₹ 500", "five percent and five hundred rupees"},
+	})
+	run(t, "hi-IN numbers", formatterFor(t, HiIN, true), []tcase{
+		{"No.5 सड़क", "No.पाँच सड़क"},
+	})
+}
+
+func TestHyphenBetweenNumbersNeverFuses(t *testing.T) {
+	run(t, "en-IN", formatterFor(t, EnIN, true), []tcase{
+		{"India won 30-7", "India won thirty to seven"},
+		{"years 1990-2000", "years nineteen ninety to two thousand"},
+		{"pages 20-5", "pages twenty to five"},
+		{"pages 20–25", "pages twenty to twenty-five"},
+		{"Covid-19", "Covid-nineteen"},
+		{"1-2-3", "one-two-three"},
+	})
+	run(t, "en-US", formatterFor(t, EnUS, true), []tcase{
+		{"India won 30-7", "India won thirty to seven"},
+		{"years 1990-2000", "years nineteen ninety to two thousand"},
+		{"Call 555-1234", "Call five hundred and fifty-five-one thousand, two hundred and thirty-four"},
+	})
+	run(t, "hi-IN", formatterFor(t, HiIN, true), []tcase{
+		{"भारत 30-7 से जीता", "भारत तीस से सात से जीता"},
+		{"1990-2000 तक", "उन्नीस सौ नब्बे से दो हज़ार तक"},
+	})
+}
+
+func TestCurrencyWordAfterAmountNotRepeated(t *testing.T) {
+	run(t, "en-IN", formatterFor(t, EnIN, false), []tcase{
+		{"₹500 rupees", "five hundred rupees"},
+		{"$5 dollars", "five dollars"},
+		{"₹5 lakh rupees", "five lakh rupees"},
+		{"₹1 rupees", "one rupee"},
+		{"₹500 रुपये", "five hundred rupees"},
+		{"₹500 rupees-worth", "five hundred rupees-worth"},
+	})
+	run(t, "en-US", formatterFor(t, EnUS, false), []tcase{
+		{"€3 Euros", "three euros"},
+		{"£2 pounds of sugar", "two pounds of sugar"},
+	})
+	run(t, "hi-IN", formatterFor(t, HiIN, false), []tcase{
+		{"₹500 रुपये", "पाँच सौ रुपये"},
+		{"₹500 rupees", "पाँच सौ रुपये"},
+		{"₹1 रुपया", "एक रुपया"},
+	})
+}
+
+func TestIndianTollFreeAndDevanagariDigits(t *testing.T) {
+	run(t, "en-IN", formatterFor(t, EnIN, true), []tcase{
+		{"Dial 1800 11 4000", "Dial 1 8 0 0 1 1 4 0 0 0"},
+		{"Dial 1800-180-1111", "Dial 1 8 0 0 1 8 0 1 1 1 1"},
+		{"Dial 1860 500 1234", "Dial 1 8 6 0 5 0 0 1 2 3 4"},
+		{"Pay ₹५००", "Pay five hundred rupees"},
+	})
+	run(t, "hi-IN", formatterFor(t, HiIN, true), []tcase{
+		{"1800 11 4000 पर कॉल करें", "एक आठ शून्य शून्य एक एक चार शून्य शून्य शून्य पर कॉल करें"},
+		{"कीमत ₹५०० है", "कीमत पाँच सौ रुपये है"},
+		{"५ लोग", "पाँच लोग"},
+		{"OTP ४८२९१६ है", "O T P चार आठ दो नौ एक छह है"},
+	})
+}
+
+func TestAdversarialReadings(t *testing.T) {
+	run(t, "en-US", formatterFor(t, EnUS, true), []tcase{
+		{"FY 2024-25 results", "F Y twenty twenty-four to twenty-five results"},
+		{"The 2024-25 season", "The twenty twenty-four to twenty-five season"},
+		{"Meet at 10:30 am", "Meet at ten thirty A M"},
+		{"Open 9am-5pm", "Open nine A M to five P M"},
+		{"Call at 9.30 pm", "Call at nine thirty P M"},
+		{"Update to v2.3.1", "Update to v2.3.1"},
+		{"Server 10.0.0.1:8080", "Server 10.0.0.1:8080"},
+		{"Score was 3-2", "Score was three to two"},
+		{"India 245/6 in 50 overs", "India 245/6 in fifty overs"},
+		{"Growth of 12.5%", "Growth of twelve point five percent"},
+		{"Up 0.25 percent", "Up zero point two five percent"},
+		{"Rs 1.5 crore", "one point five crore rupees"},
+		{"₹2.5 lakh to ₹3 lakh", "two point five lakh rupees to three lakh rupees"},
+		{"₹10,00,000", "one million rupees"},
+		{"₹ 1,23,456.78", "one hundred and twenty-three thousand, four hundred and fifty-six rupees and seventy-eight paise"},
+		{"Rs.1,00,000/-", "one hundred thousand rupees"},
+		{"₹50k", "fifty thousand rupees"},
+		{"aapka bill ₹1,250 hai", "aapka bill one thousand, two hundred and fifty rupees hai"},
+		{"आपका बिल ₹1,250 है", "आपका बिल one thousand, two hundred and fifty rupees है"},
+		{"10% छूट", "ten percent छूट"},
+		{"-5°C है", "minus five degrees Celsius है"},
+		{"2-3 दिन में", "two to three दिन में"},
+		{"Step 1: open", "Step one: open"},
+		{"Mix 3:1", "Mix 3:1"},
+		{"12/05/2024 ko", "December 5th, twenty twenty-four ko"},
+		{"Pay by 05-06-2024", "Pay by May 6th, twenty twenty-four"},
+		{"Due 2024-06-05", "Due June 5th, twenty twenty-four"},
+		{"Pin 560001", "Pin 5 6 0 0 0 1"},
+		{"Order #12345", "Order #1 2 3 4 5"},
+		{"1st, 2nd and 3rd", "1st, 2nd and 3rd"},
+		{"Temperature 37.5°C", "Temperature thirty-seven point five degrees Celsius"},
+		{"Speed 60 km/h", "Speed sixty kilometers per hour"},
+		{"Weight 5kg", "Weight five kilograms"},
+		{"Size 32GB", "Size thirty-two gigabytes"},
+		{"Battery 80%", "Battery eighty percent"},
+		{"-3.5%", "minus three point five percent"},
+		{"between 5 and 10", "between five and ten"},
+		{"Rs 499 only", "four hundred and ninety-nine rupees only"},
+		{"$1,000-$2,000", "one thousand to two thousand dollars"},
+		{"₹999-₹1,499", "nine hundred and ninety-nine to one thousand, four hundred and ninety-nine rupees"},
+		{"EMI ₹5,000/month", "E M I five thousand rupees/month"},
+		{"Interest 7.5% p.a.", "Interest seven point five percent p.a."},
+		{"Dial 100", "Dial one hundred"},
+		{"Dial 112 now", "Dial one hundred and twelve now"},
+		{"Call 1800-123-4567", "Call 1 8 0 0 1 2 3 4 5 6 7"},
+		{"Win 2-0", "Win two to zero"},
+		{"Ages 18-25", "Ages eighteen to twenty-five"},
+		{"Rooms 101-110", "Rooms one hundred and one to one hundred and ten"},
+		{"No. 7 Park Street", "No. seven Park Street"},
+		{"Plot no.45", "Plot no.forty-five"},
+		{"...and 3 more", "...and three more"},
+		{"Year 2025", "Year two thousand and twenty-five"},
+		{"Version 2.0", "Version two point zero"},
+		{"0.5 kg", "zero point five kilograms"},
+		{"3 x 4", "three x four"},
+		{"₹0.50", "zero rupees and fifty paise"},
+		{"PNR 4521367890", "P N R 4 5 2 1 3 6 7 8 9 0"},
+	})
+	run(t, "en-IN", formatterFor(t, EnIN, true), []tcase{
+		{"FY 2024-25 results", "F Y twenty twenty-four to twenty-five results"},
+		{"The 2024-25 season", "The twenty twenty-four to twenty-five season"},
+		{"Meet at 10:30 am", "Meet at ten thirty A M"},
+		{"Open 9am-5pm", "Open nine A M to five P M"},
+		{"Call at 9.30 pm", "Call at nine thirty P M"},
+		{"Update to v2.3.1", "Update to v2.3.1"},
+		{"Server 10.0.0.1:8080", "Server 10.0.0.1:8080"},
+		{"Score was 3-2", "Score was three to two"},
+		{"India 245/6 in 50 overs", "India 245/6 in fifty overs"},
+		{"Call 98765 43210", "Call 9 8 7 6 5 4 3 2 1 0"},
+		{"Call +91-98765-43210", "Call 9 1 9 8 7 6 5 4 3 2 1 0"},
+		{"Call 022-2345-6789", "Call 0 2 2 2 3 4 5 6 7 8 9"},
+		{"Growth of 12.5%", "Growth of twelve point five percent"},
+		{"Up 0.25 percent", "Up zero point two five percent"},
+		{"Rs 1.5 crore", "one point five crore rupees"},
+		{"₹2.5 lakh to ₹3 lakh", "two point five lakh rupees to three lakh rupees"},
+		{"₹10,00,000", "ten lakh rupees"},
+		{"₹ 1,23,456.78", "one lakh twenty-three thousand four hundred and fifty-six rupees and seventy-eight paise"},
+		{"Rs.1,00,000/-", "one lakh rupees"},
+		{"₹50k", "fifty thousand rupees"},
+		{"aapka bill ₹1,250 hai", "aapka bill one thousand two hundred and fifty rupees hai"},
+		{"आपका बिल ₹1,250 है", "आपका बिल one thousand two hundred and fifty rupees है"},
+		{"10% छूट", "ten percent छूट"},
+		{"-5°C है", "minus five degrees Celsius है"},
+		{"2-3 दिन में", "two to three दिन में"},
+		{"Step 1: open", "Step one: open"},
+		{"Mix 3:1", "Mix 3:1"},
+		{"12/05/2024 ko", "12th May twenty twenty-four ko"},
+		{"Pay by 05-06-2024", "Pay by 5th June twenty twenty-four"},
+		{"Due 2024-06-05", "Due 5th June twenty twenty-four"},
+		{"Pin 560001", "Pin 5 6 0 0 0 1"},
+		{"Order #12345", "Order #1 2 3 4 5"},
+		{"1st, 2nd and 3rd", "1st, 2nd and 3rd"},
+		{"Temperature 37.5°C", "Temperature thirty-seven point five degrees Celsius"},
+		{"Speed 60 km/h", "Speed sixty kilometers per hour"},
+		{"Weight 5kg", "Weight five kilograms"},
+		{"Size 32GB", "Size thirty-two gigabytes"},
+		{"Battery 80%", "Battery eighty percent"},
+		{"-3.5%", "minus three point five percent"},
+		{"between 5 and 10", "between five and ten"},
+		{"Rs 499 only", "four hundred and ninety-nine rupees only"},
+		{"$1,000-$2,000", "one thousand to two thousand dollars"},
+		{"₹999-₹1,499", "nine hundred and ninety-nine to one thousand four hundred and ninety-nine rupees"},
+		{"EMI ₹5,000/month", "E M I five thousand rupees/month"},
+		{"Interest 7.5% p.a.", "Interest seven point five percent p.a."},
+		{"Dial 100", "Dial one hundred"},
+		{"Dial 112 now", "Dial one hundred and twelve now"},
+		{"Call 1800-123-4567", "Call 1 8 0 0 1 2 3 4 5 6 7"},
+		{"Win 2-0", "Win two to zero"},
+		{"Ages 18-25", "Ages eighteen to twenty-five"},
+		{"Rooms 101-110", "Rooms one hundred and one to one hundred and ten"},
+		{"No. 7 Park Street", "No. seven Park Street"},
+		{"Plot no.45", "Plot no.forty-five"},
+		{"...and 3 more", "...and three more"},
+		{"Year 2025", "Year two thousand and twenty-five"},
+		{"Version 2.0", "Version two point zero"},
+		{"0.5 kg", "zero point five kilograms"},
+		{"3 x 4", "three x four"},
+		{"₹0.50", "zero rupees and fifty paise"},
+		{"PNR 4521367890", "P N R 4 5 2 1 3 6 7 8 9 0"},
+	})
+	run(t, "hi-IN", formatterFor(t, HiIN, true), []tcase{
+		{"FY 2024-25 results", "F Y दो हज़ार चौबीस से पच्चीस results"},
+		{"The 2024-25 season", "The दो हज़ार चौबीस से पच्चीस season"},
+		{"Meet at 10:30 am", "Meet at सुबह साढ़े दस बजे"},
+		{"Open 9am-5pm", "Open सुबह नौ बजे से शाम पाँच बजे"},
+		{"Call at 9.30 pm", "Call at रात साढ़े नौ बजे"},
+		{"Update to v2.3.1", "Update to v2.3.1"},
+		{"Server 10.0.0.1:8080", "Server 10.0.0.1:8080"},
+		{"Score was 3-2", "Score was तीन से दो"},
+		{"India 245/6 in 50 overs", "India 245/6 in पचास overs"},
+		{"Call 98765 43210", "Call नौ आठ सात छह पाँच चार तीन दो एक शून्य"},
+		{"Call +91-98765-43210", "Call नौ एक नौ आठ सात छह पाँच चार तीन दो एक शून्य"},
+		{"Call 022-2345-6789", "Call शून्य दो दो दो तीन चार पाँच छह सात आठ नौ"},
+		{"Growth of 12.5%", "Growth of बारह दशमलव पाँच प्रतिशत"},
+		{"Up 0.25 percent", "Up शून्य दशमलव दो पाँच percent"},
+		{"Rs 1.5 crore", "एक दशमलव पाँच करोड़ रुपये"},
+		{"₹2.5 lakh to ₹3 lakh", "दो दशमलव पाँच लाख रुपये से तीन लाख रुपये"},
+		{"₹10,00,000", "दस लाख रुपये"},
+		{"₹ 1,23,456.78", "एक लाख तेईस हज़ार चार सौ छप्पन रुपये और अठहत्तर पैसे"},
+		{"Rs.1,00,000/-", "एक लाख रुपये"},
+		{"₹50k", "पचास हज़ार रुपये"},
+		{"aapka bill ₹1,250 hai", "aapka bill एक हज़ार दो सौ पचास रुपये hai"},
+		{"आपका बिल ₹1,250 है", "आपका बिल एक हज़ार दो सौ पचास रुपये है"},
+		{"10% छूट", "दस प्रतिशत छूट"},
+		{"2-3 दिन में", "दो से तीन दिन में"},
+		{"Step 1: open", "Step एक: open"},
+		{"Mix 3:1", "Mix 3:1"},
+		{"12/05/2024 ko", "बारह मई दो हज़ार चौबीस ko"},
+		{"Pay by 05-06-2024", "Pay by पाँच जून दो हज़ार चौबीस"},
+		{"Due 2024-06-05", "Due पाँच जून दो हज़ार चौबीस"},
+		{"Pin 560001", "Pin पाँच छह शून्य शून्य शून्य एक"},
+		{"Order #12345", "Order #एक दो तीन चार पाँच"},
+		{"1st, 2nd and 3rd", "1st, 2nd and 3rd"},
+		{"Battery 80%", "Battery अस्सी प्रतिशत"},
+		{"-3.5%", "माइनस तीन दशमलव पाँच प्रतिशत"},
+		{"between 5 and 10", "between पाँच and दस"},
+		{"Rs 499 only", "चार सौ निन्यानवे रुपये only"},
+		{"$1,000-$2,000", "एक हज़ार से दो हज़ार डॉलर"},
+		{"₹999-₹1,499", "नौ सौ निन्यानवे से एक हज़ार चार सौ निन्यानवे रुपये"},
+		{"EMI ₹5,000/month", "E M I पाँच हज़ार रुपये/month"},
+		{"Interest 7.5% p.a.", "Interest सात दशमलव पाँच प्रतिशत p.a."},
+		{"Dial 100", "Dial एक सौ"},
+		{"Dial 112 now", "Dial एक सौ बारह now"},
+		{"Call 1800-123-4567", "Call एक आठ शून्य शून्य एक दो तीन चार पाँच छह सात"},
+		{"Win 2-0", "Win दो से शून्य"},
+		{"Ages 18-25", "Ages अठारह से पच्चीस"},
+		{"Rooms 101-110", "Rooms एक सौ एक से एक सौ दस"},
+		{"No. 7 Park Street", "No. सात Park Street"},
+		{"Plot no.45", "Plot no.पैंतालीस"},
+		{"...and 3 more", "...and तीन more"},
+		{"Year 2025", "Year दो हज़ार पच्चीस"},
+		{"Version 2.0", "Version दो दशमलव शून्य"},
+		{"3 x 4", "तीन x चार"},
+		{"₹0.50", "पचास पैसे"},
+		{"PNR 4521367890", "P N R चार पाँच दो एक तीन छह सात आठ नौ शून्य"},
+	})
+}
+
+func TestYearSpansTimeRangesAndDotTimes(t *testing.T) {
+	run(t, "en-US cutoff", ExpandNumbers(EnUS, DefaultDigitCutoff), []tcase{
+		{"FY 2026-27", "FY twenty twenty-six to twenty-seven"},
+		{"1999–2001", "nineteen ninety-nine to two thousand and one"},
+		{"2024-25-26", "two thousand and twenty-four-twenty-five-twenty-six"},
+		{"2024-01-05", "two thousand and twenty-four-0 1-0 5"},
+	})
+	run(t, "en-IN times", NormalizeTimes(EnIN), []tcase{
+		{"Open 9am-5pm", "Open nine A M to five P M"},
+		{"from 9.30 am", "from nine thirty A M"},
+		{"rate 9.30 today", "rate 9.30 today"},
+	})
+	run(t, "hi-IN times", NormalizeTimes(HiIN), []tcase{
+		{"9am–5pm", "सुबह नौ बजे से शाम पाँच बजे"},
+	})
 }

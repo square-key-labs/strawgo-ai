@@ -37,6 +37,19 @@ func ExpandCurrency(loc *Locale) Transform {
 	if len(prefixes) == 0 {
 		return Func(func(text string) string { return text })
 	}
+	names := map[*Currency]map[string]bool{}
+	for i := range l.Currencies {
+		c := &l.Currencies[i]
+		names[c] = map[string]bool{}
+		for _, other := range []*Locale{l, EnUS, HiIN} {
+			for _, oc := range other.Currencies {
+				if sharesSymbol(c, &oc) {
+					names[c][strings.ToLower(oc.Singular)] = true
+					names[c][strings.ToLower(oc.Plural)] = true
+				}
+			}
+		}
+	}
 	syms := alternation(prefixes)
 	prefixRe := regexp.MustCompile(`([-−]?)(` + syms + `)`)
 	symbolRe := regexp.MustCompile(`^(?:` + syms + `)`)
@@ -107,6 +120,9 @@ func ExpandCurrency(loc *Locale) Transform {
 						break
 					}
 				}
+			}
+			if word, wordEnd := letterRun(s, skipSpace(s, end)); names[c][strings.ToLower(word)] && !isWordRune(runeAt(s, wordEnd)) {
+				end = wordEnd
 			}
 			spoken = lead + spoken
 			if unicode.IsLetter(runeBefore(s, m[0])) && lead == "" {
@@ -263,4 +279,15 @@ func plural(n uint64, singular, pluralForm string) string {
 		return singular
 	}
 	return pluralForm
+}
+
+func sharesSymbol(a, b *Currency) bool {
+	for _, x := range a.Symbols {
+		for _, y := range b.Symbols {
+			if x == y {
+				return true
+			}
+		}
+	}
+	return false
 }

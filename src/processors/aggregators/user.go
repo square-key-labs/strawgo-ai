@@ -185,6 +185,10 @@ func (u *LLMUserAggregator) HandleFrame(ctx context.Context, frame frames.Frame,
 		err = u.PushFrame(frame, direction)
 	case *frames.LLMMessagesAppendFrame:
 		if u.realtimeLLM {
+			if u.assistant != nil {
+				u.context.Add(f.Messages...)
+				u.assistant.applied.Store(f, struct{}{})
+			}
 			err = u.PushFrame(frame, direction)
 		} else if _, run := u.applyMessagesFrame(frame); run {
 			err = u.pushContext()

@@ -374,7 +374,7 @@ func (s *Service) generate(ctx context.Context, gen *generation, c *llm.Context)
 		return nil
 	}
 	if err != nil {
-		if errors.Is(err, context.Canceled) {
+		if errors.Is(err, context.Canceled) || gen.cut.Load() {
 			return nil
 		}
 		s.withdrawSpeculation("generation failed")

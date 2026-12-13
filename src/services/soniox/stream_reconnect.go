@@ -176,6 +176,10 @@ func (r *streamReconnect) keepalive(msg reconnect.Message) bool {
 }
 
 func (r *streamReconnect) trackLocked(msg reconnect.Message) {
+	if len(r.unacked) >= maxHeldMessages {
+		r.disableLocked()
+		return
+	}
 	r.sent++
 	r.unacked = append(r.unacked, sentMessage{n: r.sent, msg: msg})
 }

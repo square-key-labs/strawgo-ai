@@ -40,6 +40,13 @@ type Params struct {
 	OnClientConnected    func(*Call)
 	OnClientDisconnected func(*Call)
 	OnSIPInfo            func(*Call, Info)
+	OnMediaChange        func(*Call, MediaState)
+}
+
+type MediaState struct {
+	Codec     string
+	Encrypted bool
+	Held      bool
 }
 
 type Info struct {

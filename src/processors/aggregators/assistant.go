@@ -45,6 +45,7 @@ type LLMAssistantAggregator struct {
 
 	params     AssistantAggregatorParams
 	summarizer *LLMContextSummarizer
+	applied    sync.Map
 
 	depth      int
 	turnActive bool
@@ -238,7 +239,9 @@ func (a *LLMAssistantAggregator) HandleFrame(ctx context.Context, frame frames.F
 	case *frames.LLMRunFrame:
 		return a.PushContextFrame(frames.Upstream)
 	case *frames.LLMMessagesAppendFrame:
-		a.applyMessagesFrame(frame)
+		if _, done := a.applied.LoadAndDelete(f); !done {
+			a.applyMessagesFrame(frame)
+		}
 		if f.RunLLM {
 			a.pushOwed = true
 		}

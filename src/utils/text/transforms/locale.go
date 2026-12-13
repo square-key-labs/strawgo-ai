@@ -238,7 +238,7 @@ var indianPhones = []PhonePattern{
 		MaxDigits: 12,
 	},
 	{
-		Pattern:   regexp.MustCompile(`1[89]00[\s\-]?\d{3}[\s\-]?\d{3,4}`),
+		Pattern:   regexp.MustCompile(`1[89]\d0[\s\-]?\d{2,4}[\s\-]?\d{3,4}`),
 		MinDigits: 10,
 		MaxDigits: 11,
 	},

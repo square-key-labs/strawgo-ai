@@ -99,13 +99,13 @@ func ClassifyError(err error) ErrorCategory
 | `ErrorCategoryInvalidRequest` | `invalid_request` | This request was rejected (HTTP 400, 404, 422): a malformed tool call, a context that is too long, an image that could not be fetched. The next request may well succeed. | No |
 | `ErrorCategoryConfiguration` | `configuration` | The service is set up with something the provider does not have, such as an unknown model or deployment. Only set from a provider error code known to mean this (see below), never from a bare status code. | Yes |
 | `ErrorCategoryRateLimit` | `rate_limit` | Too many requests in too short a window (HTTP 429). | No |
-| `ErrorCategoryQuota` | `quota` | The account's credit or usage allowance is used up (HTTP 402, or OpenAI's `insufficient_quota`). | No |
+| `ErrorCategoryQuota` | `quota` | The account's credit or usage allowance is used up (HTTP 402, or OpenAI's `insufficient_quota`). | Yes |
 | `ErrorCategoryConnectivity` | `connectivity` | The service could not be reached: a dial failure, DNS failure, timeout or `context.DeadlineExceeded`. | No |
 | `ErrorCategoryServer` | `server` | The provider reported an internal failure (HTTP 5xx). | No |
 | `ErrorCategoryApplication` | `application` | Your own code failed, not the provider. | No |
 | `ErrorCategoryContentFiltered` | `content_filtered` | The provider's content policy rejected the request, or the model refused. | No |
 
-A **permanent** category means retrying will give the same result until something changes (new credentials, new permissions, a different model). A service that reports one is called **unusable**: the failover strategy will not switch back to it, and the task applies its `ProcessorUnusablePolicy`.
+A **permanent** category means retrying will give the same result until something changes (new credentials, more credit, a different model). A service that reports one is called **unusable**: the failover strategy will not switch back to it, and the task applies its `ProcessorUnusablePolicy`. Strawgo treats `quota` as permanent for failover, where Pipecat keeps a service that reports exhausted credits usable.
 
 `ClassifyHTTPStatus` maps a status code as in the table; any other code is `unknown`. `ClassifyError` walks the error chain with `errors.As` and returns the first match of:
 

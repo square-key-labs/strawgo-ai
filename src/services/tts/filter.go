@@ -20,12 +20,14 @@ const (
 
 var (
 	mdEscape     = regexp.MustCompile("\\\\([!-/:-@\\[-`{-~])")
-	mdBlockquote = regexp.MustCompile(`(?m)^(?:>[ \t]?)+`)
-	mdHeading    = regexp.MustCompile(`(?m)^#{1,6}(?:[ \t]+(.*?))??(?:[ \t]+#+)?[ \t]*(\r?)$`)
+	mdBlockquote = regexp.MustCompile(`(?m)^(?:>[ \t]?)*>[ \t]`)
+	mdQuoteLines = regexp.MustCompile(`(?m)^(?:>[ \t]?)*>(?:[ \t]|$)`)
+	mdHeading    = regexp.MustCompile(`(?m)^#{1,6}(?:[ \t]+#+|[ \t]+(.*?)??(?:[ \t]+#+)?)[ \t]*(\r?)$`)
 	mdLink       = regexp.MustCompile(`\[([^\]]*)\]\([^)]*\)`)
 	mdRule       = regexp.MustCompile(`(?m)^[ \t]*(?:-(?:[ \t]*-){2,}|\*(?:[ \t]*\*){2,}|_(?:[ \t]*_){2,})[ \t]*$\n?`)
 	mdBullet     = regexp.MustCompile(`(?m)^([ \t]*)[-+*][ \t]+(\S)`)
-	mdItalic     = regexp.MustCompile(`\b_(.+?)_\b`)
+	mdBold       = regexp.MustCompile(`__(\S(?:.*?\S)?)__`)
+	mdItalic     = regexp.MustCompile(`\b_(\S(?:.*?\S)?)_\b`)
 	mdHeld       = regexp.MustCompile(mdHoldOpen + `(\d+)` + mdHoldClose)
 	mdEmph       = strings.NewReplacer("**", "", "__", "", "~~", "", "`", "", "*", "")
 )
@@ -41,11 +43,16 @@ func (MarkdownFilter) Filter(text string) string {
 	}
 	text = holdCode(text, hold)
 	text = mdEscape.ReplaceAllStringFunc(text, func(m string) string { return hold(m[1:]) })
-	text = mdBlockquote.ReplaceAllString(text, "")
+	if strings.Contains(text, "\n") {
+		text = mdQuoteLines.ReplaceAllString(text, "")
+	} else {
+		text = mdBlockquote.ReplaceAllString(text, "")
+	}
 	text = mdHeading.ReplaceAllString(text, "$1$2")
 	text = mdLink.ReplaceAllString(text, "$1")
 	text = mdRule.ReplaceAllString(text, "")
 	text = mdBullet.ReplaceAllString(text, "$1$2")
+	text = mdBold.ReplaceAllString(text, "$1")
 	text = mdItalic.ReplaceAllString(text, "$1")
 	text = mdEmph.Replace(text)
 	return mdHeld.ReplaceAllStringFunc(text, func(m string) string {

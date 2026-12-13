@@ -300,3 +300,20 @@ func capturedOfType(p *frameCaptureProcessor, name string) []frames.Frame {
 	}
 	return out
 }
+
+func TestUserIdleController_FiresWhenUnannouncedCallOutlastsBotSpeech(t *testing.T) {
+	idleTimeout := 40 * time.Millisecond
+	controller, capture, _ := startIdleController(t, idleTimeout)
+	runLLM := false
+
+	for _, f := range []frames.Frame{
+		frames.NewBotStartedSpeakingFrame(),
+		frames.NewFunctionCallInProgressFrame("c1", "mute_mic", nil, true),
+		frames.NewBotStoppedSpeakingFrame(),
+		frames.NewFunctionCallResultFrame("c1", "mute_mic", "ok", &runLLM),
+	} {
+		queueIdle(t, controller, f)
+		time.Sleep(10 * time.Millisecond)
+	}
+	capture.waitForFrame(t, "UserIdleTimeoutFrame", 2*time.Second)
+}

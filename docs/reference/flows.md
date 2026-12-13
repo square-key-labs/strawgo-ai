@@ -95,7 +95,7 @@ func escalate(ctx context.Context, m *flows.Manager) error {
 | `ContextStrategy` | `ContextStrategy` | `Append` | Default for nodes that do not set their own. |
 | `GlobalFunctions` | `[]Function` | none | Functions available in every node. Names must be unique. |
 | `Actions` | `map[string]ActionHandler` | none | Handlers for `Custom` actions, by type. |
-| `OnNodeEntered` | `func(m *Manager, entered NodeEntered)` | none | Called each time the flow enters a node, including the first node and a node it enters again, before the bot responds there. It runs on the manager's worker, so keep it fast. |
+| `OnNodeEntered` | `func(m *Manager, entered NodeEntered)` | none | Called each time the flow enters a node, including the first node and a node it enters again, before the bot responds there. It runs on the manager's worker, so keep it fast. `SetNode` called from it queues the node and returns at once; the node is entered right after the current one finishes. `Close` called from it stops the manager without waiting. |
 
 `NewManager` returns an error for a missing required field, an invalid strategy, a global function without a name or without a handler and `Next`, a duplicate global name, or a processor already bound to another manager.
 

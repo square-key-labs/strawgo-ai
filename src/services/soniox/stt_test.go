@@ -345,3 +345,35 @@ func TestSonioxReconnectWindowExpiryStartsAFreshStream(t *testing.T) {
 		return fake.audio[len(fake.audio)-1][0] == 3
 	})
 }
+
+func TestSonioxResumeResendsAllAudioHeldDuringOutage(t *testing.T) {
+	fake := &fakeSoniox{dropAfter: 2, lastRequest: 2}
+	url := fake.serve(t)
+	s, rec := startSoniox(t, STTConfig{URL: url, EnableReconnect: true}, nil)
+	s.SendAudio(marked(1))
+	s.SendAudio(marked(2))
+	conn := <-fake.first
+	eventually(t, "interim", func() bool {
+		rec.mu.Lock()
+		defer rec.mu.Unlock()
+		return len(rec.transcripts) == 1
+	})
+	_ = conn.UnderlyingConn().Close()
+	const n = 700
+	for i := 0; i < n; i++ {
+		s.SendAudio(make([]byte, 640))
+	}
+	deadline := time.Now().Add(4 * time.Second)
+	got := 0
+	for time.Now().Before(deadline) {
+		_, _, r := fake.snapshot()
+		got = len(r)
+		if got == n {
+			break
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	if dropped := s.session.Load().Dropped(); got != n || dropped != 0 {
+		t.Fatalf("resumed stream received %d of %d audio frames sent during a 14 s outage (700 x 20 ms); session dropped %d", got, n, dropped)
+	}
+}

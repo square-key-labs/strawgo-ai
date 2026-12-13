@@ -103,3 +103,23 @@ func TestOutputFilterResultDeliveredAsIs(t *testing.T) {
 		})
 	}
 }
+
+func TestInlineDefsMatchesUpstream(t *testing.T) {
+	cases := []struct{ name, props, defs, want string }{
+		{"oneOf", `{"a":{"oneOf":[{"$ref":"#/$defs/A"},{"type":"null"}]}}`, `{"A":{"type":"string"}}`, `{"a":{"oneOf":[{"type":"string"},{"type":"null"}]}}`},
+		{"sibling wins", `{"a":{"$ref":"#/$defs/A","description":"mine"}}`, `{"A":{"type":"string","description":"theirs"}}`, `{"a":{"type":"string","description":"mine"}}`},
+		{"self", `{"a":{"$ref":"#/$defs/A"}}`, `{"A":{"$ref":"#/$defs/A"}}`, `{"a":{}}`},
+		{"missing", `{"a":{"$ref":"#/$defs/Nope","x":{"$ref":"#/$defs/A"}}}`, `{"A":{"type":"string"}}`, `{"a":{"$ref":"#/$defs/Nope","x":{"type":"string"}}}`},
+		{"property named $ref", `{"$ref":{"$ref":"#/$defs/A"}}`, `{"A":{"type":"string"}}`, `{"$ref":{"type":"string"}}`},
+		{"nested property named $ref", `{"o":{"type":"object","properties":{"$ref":{"$ref":"#/$defs/A"}}}}`, `{"A":{"type":"string"}}`, `{"o":{"type":"object","properties":{"$ref":{"type":"string"}}}}`},
+		{"non-object def", `{"a":{"$ref":"#/$defs/A"}}`, `{"A":true}`, `{"a":{"$ref":"#/$defs/A"}}`},
+	}
+	for _, c := range cases {
+		in := &inliner{defs: rawSchema(t, c.defs), recursive: map[string]bool{}}
+		got, err := in.inline(rawSchema(t, c.props), nil)
+		if want := rawSchema(t, c.want); err != nil || !reflect.DeepEqual(got, want) {
+			out, _ := json.Marshal(got)
+			t.Errorf("%s: got %s, err %v", c.name, out, err)
+		}
+	}
+}

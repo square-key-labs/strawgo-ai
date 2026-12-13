@@ -95,7 +95,12 @@ type Base struct {
 	ttfbTimer    *time.Timer
 
 	pendingAudioBytes atomic.Int64
-	finalizeRequested atomic.Bool
+
+	finalizeMu        sync.Mutex
+	finalizeRequested bool
+	finalizeStale     bool
+	finalizeAnswered  bool
+	finalSeen         bool
 
 	transformsMu sync.RWMutex
 	transforms   []*textTransform
@@ -173,7 +178,25 @@ func (b *Base) SampleRate() int {
 }
 
 func (b *Base) RequestFinalize() {
-	b.finalizeRequested.Store(true)
+	b.finalizeMu.Lock()
+	b.finalizeRequested, b.finalizeStale = true, false
+	b.finalizeMu.Unlock()
+}
+
+func (b *Base) acceptFinalized(confirmationOnly bool) bool {
+	b.finalizeMu.Lock()
+	defer b.finalizeMu.Unlock()
+	switch {
+	case b.finalizeRequested:
+		b.finalizeRequested, b.finalizeAnswered = false, true
+	case b.finalizeStale:
+		b.finalizeStale = false
+		return false
+	case confirmationOnly || b.finalizeAnswered:
+		return false
+	}
+	b.finalSeen = true
+	return true
 }
 
 func (b *Base) Muted() bool {
@@ -309,7 +332,10 @@ func (b *Base) userStarted() {
 		return
 	}
 	b.userSpeaking = true
-	b.finalizeRequested.Store(false)
+	b.finalizeMu.Lock()
+	b.finalizeStale = b.finalizeRequested
+	b.finalizeRequested, b.finalizeAnswered, b.finalSeen = false, false, false
+	b.finalizeMu.Unlock()
 	b.cancelTTFB()
 	if b.segmented != nil {
 		b.segmented.begin()
@@ -323,7 +349,9 @@ func (b *Base) userStopped(speechEnd time.Time) {
 	b.userSpeaking = false
 	b.armTTFB(speechEnd)
 	if finalizer, ok := b.stream.(Finalizer); ok {
-		b.finalizeRequested.Store(true)
+		b.finalizeMu.Lock()
+		b.finalizeRequested, b.finalizeStale = !b.finalSeen, false
+		b.finalizeMu.Unlock()
 		finalizer.Finalize()
 	}
 	if b.segmented != nil {
@@ -426,7 +454,7 @@ type sink struct {
 
 func (s sink) Transcript(t Transcript) {
 	if t.Text == "" {
-		if t.Final && t.Finalized && s.b.finalizeRequested.CompareAndSwap(true, false) {
+		if t.Final && t.Finalized && s.b.acceptFinalized(true) {
 			s.b.onFinal(t)
 			_ = s.b.PushFrame(frames.NewTranscriptionFinalizedFrame(), frames.Downstream)
 		}
@@ -438,9 +466,7 @@ func (s sink) Transcript(t Transcript) {
 		_ = s.b.PushFrame(f, frames.Downstream)
 		return
 	}
-	if t.Finalized {
-		s.b.finalizeRequested.Store(false)
-	}
+	finalized := t.Finalized && s.b.acceptFinalized(false)
 	runs := t.Runs
 	if len(runs) == 0 {
 		runs = []SpeakerRun{{Text: t.Text}}
@@ -450,7 +476,7 @@ func (s sink) Transcript(t Transcript) {
 	for i, run := range runs {
 		f := frames.NewTranscriptionFrame(s.b.transformText(run.Text, TranscriptionFinal), true)
 		f.Language = t.Language
-		f.Finalized = t.Finalized && i == len(runs)-1
+		f.Finalized = finalized && i == len(runs)-1
 		f.Speaker = s.b.speaker(run.Speaker)
 		_ = s.b.PushFrame(f, frames.Downstream)
 	}

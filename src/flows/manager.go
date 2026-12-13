@@ -129,6 +129,7 @@ type Manager struct {
 	initialized atomic.Bool
 	hookStarted atomic.Bool
 	warnedHook  atomic.Bool
+	inCallback  atomic.Bool
 }
 
 func NewManager(cfg Config) (*Manager, error) {
@@ -246,7 +247,7 @@ func (m *Manager) SetNode(ctx context.Context, node *Node) error {
 	if slot, ok := ctx.Value(handlerKey{}).(*handlerSlot); ok && slot.m == m && slot.capture(node) {
 		return nil
 	}
-	if m.inWorker(ctx) {
+	if m.inWorker(ctx) || m.inCallback.Load() {
 		m.enqueue(func(ctx context.Context) error { return m.setNode(ctx, node, "") }, false)
 		return nil
 	}
@@ -261,6 +262,9 @@ func (m *Manager) SetNode(ctx context.Context, node *Node) error {
 
 func (m *Manager) Close() {
 	m.cancel()
+	if m.inCallback.Load() {
+		return
+	}
 	m.jobsMu.Lock()
 	started := m.started
 	m.jobsMu.Unlock()
@@ -397,6 +401,15 @@ func (m *Manager) scheduleTransition(p pendingTransition) {
 	}, false)
 }
 
+func (m *Manager) notifyEntered(entered NodeEntered) {
+	if m.entered == nil {
+		return
+	}
+	m.inCallback.Store(true)
+	defer m.inCallback.Store(false)
+	m.entered(m, entered)
+}
+
 func nodeEnteredFrame(e NodeEntered) *frames.FlowNodeEnteredFrame {
 	f := frames.NewFlowNodeEnteredFrame(e.Node)
 	f.PreviousNode = e.PreviousNode
@@ -510,9 +523,7 @@ func (m *Manager) prepareAndSet(ctx context.Context, name string, node *Node, vi
 	m.current = name
 	m.currentMu.Unlock()
 
-	if m.entered != nil {
-		m.entered(m, entered)
-	}
+	m.notifyEntered(entered)
 	if err := m.task.QueueFrames([]frames.Frame{nodeEnteredFrame(entered)}); err != nil {
 		return err
 	}

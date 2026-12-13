@@ -48,6 +48,8 @@ type peerOpts struct {
 	users        map[string]string
 	challengeInv bool
 	plainOnly    bool
+	grantExpires string
+	refuseReg    bool
 }
 
 type peerCall struct {
@@ -494,6 +496,11 @@ func (p *peer) onRegister(req *sip.Request, tx sip.ServerTransaction) {
 		return
 	}
 	p.reqs <- req
+	o := p.options()
+	if o.refuseReg {
+		_ = tx.Respond(sip.NewResponseFromRequest(req, sip.StatusForbidden, "Forbidden", nil))
+		return
+	}
 	user := req.To().Address.User
 	p.mu.Lock()
 	if exp := req.GetHeader("Expires"); exp != nil && exp.Value() == "0" {
@@ -505,6 +512,9 @@ func (p *peer) onRegister(req *sip.Request, tx sip.ServerTransaction) {
 	res := sip.NewResponseFromRequest(req, sip.StatusOK, "OK", nil)
 	if exp := req.GetHeader("Expires"); exp != nil {
 		res.AppendHeader(sip.NewHeader("Expires", exp.Value()))
+		if o.grantExpires != "" && exp.Value() != "0" {
+			res.AppendHeader(sip.NewHeader("Contact", "<"+req.Contact().Address.String()+">;expires="+o.grantExpires))
+		}
 	}
 	_ = tx.Respond(res)
 }

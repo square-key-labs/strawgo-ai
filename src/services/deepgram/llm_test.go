@@ -104,3 +104,18 @@ func TestDeepgramLLMLeavesMIPAndReasoningUnsetByDefault(t *testing.T) {
 		}
 	}
 }
+
+func TestDeepgramLLMSendsTextPartsAsPlainText(t *testing.T) {
+	srv, reqs := thinkServer(t, "data: {\"choices\":[{\"delta\":{\"content\":\"hi\"}}]}\n\n", "data: [DONE]\n\n")
+	cfg := LLMConfig{}
+	cfg.BaseURL = srv.URL
+	_, settings := resolveLLM(cfg)
+	msg := llm.Message{Role: llm.RoleUser, Parts: []llm.Part{llm.TextPart{Text: "Book a table. "}, llm.TextPart{Text: "For two."}}}
+	if err := NewLLMProvider(cfg).Stream(context.Background(), llm.Snapshot{Messages: []llm.Message{msg}}, settings, func(llm.Event) {}); err != nil {
+		t.Fatal(err)
+	}
+	msgs, _ := (<-reqs).body["messages"].([]any)
+	if len(msgs) != 1 || msgs[0].(map[string]any)["content"] != "Book a table. For two." {
+		t.Fatalf("messages = %v", msgs)
+	}
+}

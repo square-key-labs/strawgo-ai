@@ -14,7 +14,11 @@ import (
 
 const srtpReplayWindow = 64
 
-var errSkipPacket = errors.New("sip: unusable RTP packet")
+var (
+	errSkipPacket    = errors.New("sip: unusable RTP packet")
+	errNoCrypto      = errors.New("sip: SRTP offered without a supported crypto attribute")
+	errPlainRequired = errors.New("sip: SRTP required but the far end offered plain RTP")
+)
 
 type mediaSession struct {
 	conn    *net.UDPConn
@@ -22,9 +26,11 @@ type mediaSession struct {
 	port    int
 	sessID  uint64
 	version uint64
+	require bool
 
 	mu          sync.Mutex
 	remote      *net.UDPAddr
+	dir         direction
 	codecs      []codec
 	localCrypto *sdpCrypto
 	remoteKey   []byte
@@ -49,6 +55,7 @@ func newMediaSession(bindIP, advertise net.IP) (*mediaSession, error) {
 	return &mediaSession{
 		conn:   conn,
 		ip:     advertise,
+		dir:    dirSendRecv,
 		port:   conn.LocalAddr().(*net.UDPAddr).Port,
 		sessID: binary.BigEndian.Uint64(seed[:8]) >> 1,
 		seq:    binary.BigEndian.Uint16(seed[8:10]),
@@ -81,7 +88,10 @@ func (m *mediaSession) offer(secure bool) ([]byte, error) {
 
 func (m *mediaSession) answer(d sdpDesc) ([]byte, error) {
 	if d.secure && d.crypto == nil {
-		return nil, errors.New("sip: SRTP offered without a supported crypto suite")
+		return nil, errNoCrypto
+	}
+	if m.require && d.crypto == nil {
+		return nil, errPlainRequired
 	}
 	negotiated, err := negotiate(d.codecs)
 	if err != nil {
@@ -103,10 +113,13 @@ func (m *mediaSession) answer(d sdpDesc) ([]byte, error) {
 		return nil, err
 	}
 	m.version++
-	return buildSDP(m.ip, m.port, m.sessID, m.version, negotiated, crypto), nil
+	return renderSDP(m.ip, m.sessID, m.version, d.media, d.audio, audioLine(m.port, d.proto, negotiated, crypto, d.dir.reverse())), nil
 }
 
 func (m *mediaSession) applyAnswer(d sdpDesc) error {
+	if m.require && d.crypto == nil {
+		return ErrSRTPRequired
+	}
 	negotiated, err := negotiate(d.codecs)
 	if err != nil {
 		return err
@@ -119,6 +132,10 @@ func (m *mediaSession) applyAnswer(d sdpDesc) error {
 func (m *mediaSession) applyLocked(d sdpDesc, codecs []codec) error {
 	m.remote = &net.UDPAddr{IP: d.ip, Port: d.port}
 	m.codecs = codecs
+	m.dir = d.dir
+	if d.ip.IsUnspecified() {
+		m.dir = dirInactive
+	}
 	if d.crypto == nil || m.localCrypto == nil {
 		m.enc, m.dec, m.remoteKey = nil, nil, nil
 		return nil
@@ -147,6 +164,12 @@ func (m *mediaSession) encrypted() bool {
 	return m.enc != nil
 }
 
+func (m *mediaSession) remoteDirection() direction {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return m.dir
+}
+
 func (m *mediaSession) negotiated() []codec {
 	m.mu.Lock()
 	defer m.mu.Unlock()
@@ -155,9 +178,10 @@ func (m *mediaSession) negotiated() []codec {
 
 func (m *mediaSession) writeRTP(payload []byte, pt uint8, marker bool, advance uint32) error {
 	m.mu.Lock()
-	remote, enc := m.remote, m.enc
+	remote, enc, dir := m.remote, m.enc, m.dir
 	m.mu.Unlock()
-	if remote == nil {
+	if remote == nil || !dir.receives() {
+		m.ts += advance
 		return nil
 	}
 	pkt := rtp.Packet{

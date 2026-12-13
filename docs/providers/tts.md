@@ -530,7 +530,7 @@ func newOpenAITTS() *openai.RealtimeTTSService {
 ```
 
 - Each sentence is its own out-of-band response (`conversation: "none"`), so the text never becomes a conversation. Sentences synthesize in parallel and their audio plays in sentence order.
-- A barge-in cancels every response still speaking, including one the server creates after the barge-in. A rejected request is reported once and ends its sentence at once.
+- A barge-in cancels every response still speaking, including one the server creates after the barge-in. A rejected request is reported once and ends its sentence at once; an error that names no request ends the oldest sentence still waiting for its response.
 
 ### OpenAI Speech API (deprecated)
 

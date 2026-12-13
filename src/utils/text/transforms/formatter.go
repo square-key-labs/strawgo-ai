@@ -1,6 +1,11 @@
 package transforms
 
-import "regexp"
+import (
+	"regexp"
+	"strings"
+)
+
+var asciiDigits = Func(strings.NewReplacer("०", "0", "१", "1", "२", "2", "३", "3", "४", "4", "५", "5", "६", "6", "७", "7", "८", "8", "९", "9").Replace)
 
 var urlRe = regexp.MustCompile(`(?i)\b(?:https?://|www\.)[^\s<>"]+`)
 
@@ -62,6 +67,9 @@ func NewVoiceFormatter(o VoiceFormatterOptions) (*Chain, error) {
 			return nil, err
 		}
 		ts = append(ts, r)
+	}
+	if len(ts) > 0 {
+		ts = append([]Transform{asciiDigits}, ts...)
 	}
 	c := NewChain(ts...)
 	c.protect = urlRe

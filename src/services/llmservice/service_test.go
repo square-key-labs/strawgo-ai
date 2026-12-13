@@ -2246,3 +2246,55 @@ func TestStoppedServiceReleasesItsExtensions(t *testing.T) {
 		t.Fatalf("extension still held after its service stopped: %v", err)
 	}
 }
+
+type errorRewriter struct{}
+
+func (errorRewriter) Order() int { return 0 }
+func (errorRewriter) FilterPushFrame(f frames.Frame, d frames.FrameDirection) []frames.Frame {
+	if ef, ok := f.(*frames.ErrorFrame); ok && d == frames.Upstream {
+		return []frames.Frame{frames.NewCategorizedErrorFrame(ef.Error, ef.Category)}
+	}
+	return []frames.Frame{f}
+}
+
+func TestFilterReplacingOwnErrorKeepsTheServiceAsSource(t *testing.T) {
+	h := newHarness(t, func(context.Context, llm.Snapshot, llm.Settings, func(llm.Event)) error {
+		return &httpStatusError{status: 401}
+	}, nil)
+	if err := h.svc.AddExtension(errorRewriter{}); err != nil {
+		t.Fatal(err)
+	}
+	h.generate(t, llm.NewContext(llm.User("u")))
+	ef := h.up.waitForType(t, is[*frames.ErrorFrame], "error").(*frames.ErrorFrame)
+	if ef.Processor != h.svc.Name() {
+		t.Fatalf("Processor = %q, want %q", ef.Processor, h.svc.Name())
+	}
+}
+
+type inferenceCutter struct{ host Host }
+
+func (c *inferenceCutter) Order() int    { return 0 }
+func (c *inferenceCutter) Attach(h Host) { c.host = h }
+
+func TestInferenceCutByExtensionSwallowsProviderError(t *testing.T) {
+	streaming := make(chan struct{})
+	h := newHarness(t, func(ctx context.Context, _ llm.Snapshot, _ llm.Settings, emit func(llm.Event)) error {
+		emit(llm.TextDelta{Text: "partial"})
+		close(streaming)
+		<-ctx.Done()
+		return errors.New("read tcp: use of closed network connection")
+	}, nil)
+	ext := &inferenceCutter{}
+	_ = h.svc.AddExtension(ext)
+	c := llm.NewContext(llm.User("u"))
+	h.generate(t, c)
+	<-streaming
+	if !ext.host.CancelInference(c) {
+		t.Fatal("inference not cancelled")
+	}
+	h.down.waitForType(t, is[*frames.LLMFullResponseEndFrame], "end")
+	time.Sleep(100 * time.Millisecond)
+	if i := indexOf(h.up.all(), is[*frames.ErrorFrame]); i >= 0 {
+		t.Fatalf("cut inference pushed an error upstream: %v", h.up.all()[i].(*frames.ErrorFrame).Error)
+	}
+}

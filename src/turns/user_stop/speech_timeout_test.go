@@ -238,7 +238,7 @@ func TestSpeechTimeoutWaitsForTheFinalizedSpeakerRun(t *testing.T) {
 	}
 }
 
-func TestSpeechTimeoutUnfinalizedTranscriptKeepsSTTWaitOnceSourceFinalizes(t *testing.T) {
+func TestSpeechTimeoutUnfinalizedTranscriptEndsSTTWaitAfterAFinalizedTurn(t *testing.T) {
 	strategy := user_stop.NewSpeechTimeoutUserTurnStopStrategy(20 * time.Millisecond)
 	strategy.SetTTFSP99Latency(10 * time.Second)
 	strategy.ShouldStop(frames.NewUserStartedSpeakingFrame())
@@ -253,10 +253,7 @@ func TestSpeechTimeoutUnfinalizedTranscriptKeepsSTTWaitOnceSourceFinalizes(t *te
 	strategy.ShouldStop(frames.NewUserStartedSpeakingFrame())
 	strategy.ShouldStop(frames.NewUserStoppedSpeakingFrame())
 	time.Sleep(30 * time.Millisecond)
-	if strategy.ShouldStop(frames.NewTranscriptionFrame("second", true)) {
-		t.Fatalf("expected an unfinalized transcript to keep waiting for STT")
-	}
-	if !strategy.ShouldStop(frames.NewTranscriptionFinalizedFrame()) {
-		t.Fatalf("expected the finalization to end the second turn")
+	if !strategy.ShouldStop(frames.NewTranscriptionFrame("second", true)) {
+		t.Fatalf("expected an unfinalized final transcript to end the second turn without the STT wait")
 	}
 }

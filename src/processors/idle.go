@@ -61,7 +61,6 @@ func (c *UserIdleController) HandleFrame(ctx context.Context, frame frames.Frame
 		c.cancelIdleTimer()
 
 	case *frames.FunctionCallInProgressFrame:
-		c.track(c.calls, f.ToolCallID, true)
 		c.cancelIdleTimer()
 
 	case *frames.FunctionCallResultFrame:

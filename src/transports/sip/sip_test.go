@@ -1,6 +1,7 @@
 package sip
 
 import (
+	"bytes"
 	"context"
 	"crypto/ecdsa"
 	"crypto/elliptic"
@@ -8,6 +9,7 @@ import (
 	"crypto/tls"
 	"crypto/x509"
 	"crypto/x509/pkix"
+	"encoding/base64"
 	"encoding/pem"
 	"errors"
 	"math/big"
@@ -837,4 +839,338 @@ func TestJitterBufferReordersAndHoldsMinimum(t *testing.T) {
 	if d := due.Sub(at(90)); d != 40*time.Millisecond {
 		t.Fatalf("packet beyond the maximum scheduled %v ahead, want the minimum", d)
 	}
+}
+
+func TestMain(m *testing.M) {
+	sip.SetTimers(25*time.Millisecond, 400*time.Millisecond, 500*time.Millisecond)
+	os.Exit(m.Run())
+}
+
+func reInvite(pc *peerCall, body []byte) *sip.Response {
+	req := sip.NewRequest(sip.INVITE, pc.target())
+	req.SetTransport("UDP")
+	if body != nil {
+		req.AppendHeader(sip.NewHeader("Content-Type", "application/sdp"))
+		req.SetBody(body)
+	}
+	return pc.do(req)
+}
+
+func ackPeer(pc *peerCall) {
+	_ = pc.dc.WriteRequest(sip.NewRequest(sip.ACK, pc.target()))
+}
+
+func withDirection(sdp []byte, dir direction) []byte {
+	return bytes.Replace(sdp, []byte("a=sendrecv"), []byte("a="+string(dir)), 1)
+}
+
+func TestHoldAnswerDirection(t *testing.T) {
+	ep, calls := startBot(t, Config{})
+	p := newUDPPeer(t)
+	pc := dialBot(t, p, ep, localCodecs)
+	nextCall(t, calls)
+	for dir, want := range map[direction]direction{dirSendOnly: dirRecvOnly, dirInactive: dirInactive, dirRecvOnly: dirSendOnly, dirSendRecv: dirSendRecv} {
+		res := reInvite(pc, withDirection(buildSDP(net.IPv4(127, 0, 0, 1), pc.port(), 9, 2, localCodecs, nil), dir))
+		ackPeer(pc)
+		if !strings.Contains(string(res.Body()), "a="+string(want)+"\r\n") {
+			t.Fatalf("a=%s re-INVITE answered %d without a=%s:\n%s", dir, res.StatusCode, want, res.Body())
+		}
+	}
+}
+
+func TestHoldStopsAudioSuspendsRTPTimeoutAndResumes(t *testing.T) {
+	changes := make(chan MediaState, 8)
+	ep, calls := startBot(t, Config{Params: Params{RTPTimeout: 500 * time.Millisecond, OnMediaChange: func(c *Call, st MediaState) { changes <- st }}})
+	p := newUDPPeer(t)
+	pc := dialBot(t, p, ep, localCodecs)
+	b := nextCall(t, calls)
+	pc.sendTone(10, 440)
+	res := reInvite(pc, withDirection(buildSDP(net.IPv4(127, 0, 0, 1), pc.port(), 9, 2, localCodecs, nil), dirInactive))
+	ackPeer(pc)
+	if res.StatusCode != 200 {
+		t.Fatalf("hold answered %d", res.StatusCode)
+	}
+	if st := <-changes; !st.Held {
+		t.Fatalf("hold event %+v", st)
+	}
+	time.Sleep(100 * time.Millisecond)
+	drain(pc)
+	speak(t, b, 1500*time.Millisecond, 8000)
+	select {
+	case <-b.call.Done():
+		t.Fatalf("call on hold was hung up: %s", b.call.CloseReason())
+	case <-time.After(1500 * time.Millisecond):
+	}
+	if n := len(collect(pc, 50*time.Millisecond)); n != 0 {
+		t.Fatalf("bot sent %d RTP packets while held", n)
+	}
+	reInvite(pc, buildSDP(net.IPv4(127, 0, 0, 1), pc.port(), 9, 3, localCodecs, nil))
+	ackPeer(pc)
+	if st := <-changes; st.Held {
+		t.Fatalf("resume event %+v", st)
+	}
+	speak(t, b, 300*time.Millisecond, 8000)
+	if n := loudPackets(collect(pc, 600*time.Millisecond), 0); n < 8 {
+		t.Fatalf("audio did not resume: %d loud packets", n)
+	}
+	p.expect(sip.BYE)
+	if r := b.call.CloseReason(); r != RTPTimeoutReason {
+		t.Fatalf("RTP timeout not restored after resume: close reason %q", r)
+	}
+}
+
+func TestSRTPRequiredRefusesPlainReInvite(t *testing.T) {
+	ep, calls := startBot(t, Config{MediaEncryption: MediaEncryptionSRTP})
+	p := newUDPPeer(t)
+	pc, err := p.dial(t, "sip:bot@"+ep.Addr(), true, localCodecs)
+	if err != nil {
+		t.Fatal(err)
+	}
+	b := nextCall(t, calls)
+	plain, err := net.ListenUDP("udp", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer plain.Close()
+	res := reInvite(pc, buildSDP(net.IPv4(127, 0, 0, 1), plain.LocalAddr().(*net.UDPAddr).Port, 9, 2, localCodecs, nil))
+	ackPeer(pc)
+	drain(pc)
+	speak(t, b, 500*time.Millisecond, 8000)
+	_ = plain.SetReadDeadline(time.Now().Add(time.Second))
+	buf := make([]byte, 1500)
+	clear := 0
+	for {
+		n, _, err := plain.ReadFromUDP(buf)
+		if err != nil {
+			break
+		}
+		var pkt rtp.Packet
+		if pkt.Unmarshal(buf[:n]) == nil && len(pkt.Payload) == 160 && rms(decodePayload(0, pkt.Payload)) > 1000 {
+			clear++
+		}
+	}
+	if res.StatusCode != 488 || !b.call.MediaEncrypted() || clear > 0 {
+		t.Fatalf("plain re-INVITE: status=%d MediaEncrypted=%v cleartext speech packets=%d", res.StatusCode, b.call.MediaEncrypted(), clear)
+	}
+	if n := loudPackets(collect(pc, 300*time.Millisecond), 0); n == 0 {
+		t.Fatal("SRTP audio stopped after the refused re-INVITE")
+	}
+}
+
+func TestOptionalSRTPDowngradeIsReported(t *testing.T) {
+	changes := make(chan MediaState, 4)
+	ep, calls := startBot(t, Config{Params: Params{OnMediaChange: func(c *Call, st MediaState) { changes <- st }}})
+	p := newUDPPeer(t)
+	pc, err := p.dial(t, "sip:bot@"+ep.Addr(), true, localCodecs)
+	if err != nil {
+		t.Fatal(err)
+	}
+	b := nextCall(t, calls)
+	if res := reInvite(pc, buildSDP(net.IPv4(127, 0, 0, 1), pc.port(), 9, 2, localCodecs, nil)); res.StatusCode != 200 {
+		t.Fatalf("status %d", res.StatusCode)
+	}
+	ackPeer(pc)
+	select {
+	case st := <-changes:
+		if st.Encrypted || b.call.MediaEncrypted() {
+			t.Fatalf("downgrade event %+v, MediaEncrypted=%v", st, b.call.MediaEncrypted())
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("no event for the SRTP downgrade")
+	}
+}
+
+func TestReInviteWithoutSDPAppliesAnswerInAck(t *testing.T) {
+	ep, calls := startBot(t, Config{})
+	p := newUDPPeer(t)
+	pc := dialBot(t, p, ep, localCodecs)
+	b := nextCall(t, calls)
+	res := reInvite(pc, nil)
+	if res.StatusCode != 200 {
+		t.Fatalf("status %d", res.StatusCode)
+	}
+	if _, err := parseSDP(res.Body()); err != nil {
+		t.Fatalf("200 has no offer: %v", err)
+	}
+	moved, err := net.ListenUDP("udp", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer moved.Close()
+	ack := sip.NewRequest(sip.ACK, pc.target())
+	ack.AppendHeader(sip.NewHeader("Content-Type", "application/sdp"))
+	ack.SetBody(buildSDP(net.IPv4(127, 0, 0, 1), moved.LocalAddr().(*net.UDPAddr).Port, 9, 2, localCodecs, nil))
+	if err := pc.dc.WriteRequest(ack); err != nil {
+		t.Fatal(err)
+	}
+	time.Sleep(200 * time.Millisecond)
+	speak(t, b, 500*time.Millisecond, 8000)
+	_ = moved.SetReadDeadline(time.Now().Add(time.Second))
+	buf := make([]byte, 1500)
+	got := 0
+	for {
+		if _, _, err := moved.ReadFromUDP(buf); err != nil {
+			break
+		}
+		got++
+	}
+	if got == 0 {
+		t.Fatal("SDP answer carried in ACK ignored")
+	}
+}
+
+func TestRegistrationUsesGrantedContactExpiresAndReportsFailure(t *testing.T) {
+	reg := newRegistrar(t, "udp", tls.Certificate{})
+	reg.set(func(o *peerOpts) { o.grantExpires = "2" })
+	events := make(chan error, 4)
+	ep, err := NewEndpoint(Config{Host: "127.0.0.1", Logger: quietLog,
+		Registration: &Registration{Registrar: reg.addr, Domain: "example.test", Username: "bot", Password: "s3cret", Expiry: 300 * time.Second,
+			OnChange: func(ok bool, err error) {
+				if !ok {
+					events <- err
+				}
+			}}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := ep.Start(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	defer ep.Close()
+	reg.expect(sip.REGISTER)
+	start := time.Now()
+	reg.expect(sip.REGISTER)
+	if d := time.Since(start); d > 2*time.Second {
+		t.Fatalf("refresh after %v for a 2 s binding", d)
+	}
+	reg.set(func(o *peerOpts) { o.refuseReg = true })
+	select {
+	case err := <-events:
+		if err == nil || ep.Registered() {
+			t.Fatalf("failure event err=%v Registered=%v", err, ep.Registered())
+		}
+	case <-time.After(4 * time.Second):
+		t.Fatal("no event after the registrar refused the refresh")
+	}
+}
+
+func TestAnswerKeepsMediaLines(t *testing.T) {
+	offer := "v=0\r\no=- 1 1 IN IP4 127.0.0.1\r\ns=-\r\nc=IN IP4 127.0.0.1\r\nt=0 0\r\n" +
+		"m=video 4002 RTP/AVP 96\r\na=rtpmap:96 H264/90000\r\n" +
+		"m=audio 4000 RTP/AVP 0 101\r\na=rtpmap:0 PCMU/8000\r\na=rtpmap:101 telephone-event/8000\r\n"
+	d, err := parseSDP([]byte(offer))
+	if err != nil {
+		t.Fatal(err)
+	}
+	m, err := newMediaSession(net.IPv4(127, 0, 0, 1), net.IPv4(127, 0, 0, 1))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer m.close()
+	body, err := m.answer(d)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var lines []string
+	for _, l := range strings.Split(string(body), "\r\n") {
+		if strings.HasPrefix(l, "m=") {
+			lines = append(lines, l)
+		}
+	}
+	if len(lines) != 2 || lines[0] != "m=video 0 RTP/AVP 96" || !strings.HasPrefix(lines[1], "m=audio ") {
+		t.Fatalf("answer m-lines %q", lines)
+	}
+}
+
+func TestAnswerProfileMatchesOffer(t *testing.T) {
+	c, _ := newCrypto(1)
+	offer := bytes.Replace(buildSDP(net.IPv4(127, 0, 0, 1), 4000, 1, 1, localCodecs, c), []byte("RTP/SAVP"), []byte("RTP/AVP"), 1)
+	d, err := parseSDP(offer)
+	if err != nil {
+		t.Fatal(err)
+	}
+	m, _ := newMediaSession(net.IPv4(127, 0, 0, 1), net.IPv4(127, 0, 0, 1))
+	defer m.close()
+	body, err := m.answer(d)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(body), " RTP/AVP ") || strings.Contains(string(body), "a=crypto") || m.encrypted() {
+		t.Fatalf("RTP/AVP offer with a=crypto answered:\n%s", body)
+	}
+	m.require = true
+	if _, err := m.answer(d); !errors.Is(err, errPlainRequired) {
+		t.Fatalf("SRTP-required endpoint accepted RTP/AVP with a=crypto: %v", err)
+	}
+}
+
+func TestCryptoKeyParameters(t *testing.T) {
+	c, _ := newCrypto(1)
+	key := base64.StdEncoding.EncodeToString(c.key)
+	for v, ok := range map[string]bool{
+		"1 AES_CM_128_HMAC_SHA1_80 inline:" + key:                        true,
+		"1 AES_CM_128_HMAC_SHA1_80 inline:" + key + "|2^31":              true,
+		"1 AES_CM_128_HMAC_SHA1_80 inline:" + key + "|1048576":           true,
+		"1 AES_CM_128_HMAC_SHA1_80 inline:" + key + "|2^20|1:4":          false,
+		"1 AES_CM_128_HMAC_SHA1_80 inline:" + key + "|1:4":               false,
+		"1 AES_CM_128_HMAC_SHA1_80 inline:" + key + " UNENCRYPTED_SRTCP": false,
+	} {
+		if got := parseCrypto(v) != nil; got != ok {
+			t.Errorf("parseCrypto(%q) accepted=%v, want %v", v, got, ok)
+		}
+	}
+	offer := strings.Replace(string(buildSDP(net.IPv4(127, 0, 0, 1), 4000, 1, 1, localCodecs, c)), key, key+"|2^20|1:4", 1)
+	d, err := parseSDP([]byte(offer))
+	if err != nil {
+		t.Fatal(err)
+	}
+	m, _ := newMediaSession(net.IPv4(127, 0, 0, 1), net.IPv4(127, 0, 0, 1))
+	defer m.close()
+	if _, err := m.answer(d); !errors.Is(err, errNoCrypto) {
+		t.Fatalf("SAVP offer whose only key needs an MKI: %v", err)
+	}
+}
+
+func TestDTMFLateEndPacket(t *testing.T) {
+	var det dtmfDetector
+	n := 0
+	for _, pkt := range []struct {
+		ts uint32
+		ev byte
+	}{{1000, 1}, {1000, 1}, {2600, 2}, {1000, 1}, {2600, 2}} {
+		if _, ok := det.detect(pkt.ts, dtmfPayload(nil, pkt.ev, true, 800)); ok {
+			n++
+		}
+	}
+	if n != 2 {
+		t.Fatalf("2 key presses with a reordered end-packet retransmission produced %d digits", n)
+	}
+}
+
+func TestCloseWhileAwaitingAck(t *testing.T) {
+	ep, _ := startBot(t, Config{})
+	p := newUDPPeer(t)
+	var uri sip.Uri
+	_ = sip.ParseUri("sip:bot@"+ep.Addr(), &uri)
+	c := p.newRTP(sdpDesc{})
+	defer c.conn.Close()
+	req := sip.NewRequest(sip.INVITE, uri)
+	req.SetTransport("UDP")
+	req.AppendHeader(sip.NewHeader("Content-Type", "application/sdp"))
+	req.SetBody(buildSDP(net.IPv4(127, 0, 0, 1), c.port(), 9, 1, localCodecs, nil))
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	dc, err := p.dua.WriteInvite(ctx, req)
+	if err == nil {
+		err = dc.WaitAnswer(ctx, sipgo.AnswerOptions{})
+	}
+	if err != nil {
+		t.Fatal(err)
+	}
+	c.dc = dc
+	p.mu.Lock()
+	p.calls[req.CallID().Value()] = c
+	p.mu.Unlock()
+	_ = ep.Close()
+	p.expect(sip.BYE)
 }

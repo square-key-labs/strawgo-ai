@@ -492,9 +492,11 @@ func (in *inliner) inline(node any, expanding []string) (any, error) {
 		if err := in.count(); err != nil {
 			return nil, err
 		}
+		ref, _ := v["$ref"].(string)
+		isRef := strings.HasPrefix(ref, "#/$defs/")
 		out := make(map[string]any, len(v))
 		for k, item := range v {
-			if k == "$ref" {
+			if isRef && k == "$ref" {
 				continue
 			}
 			x, err := in.inline(item, expanding)
@@ -503,11 +505,7 @@ func (in *inliner) inline(node any, expanding []string) (any, error) {
 			}
 			out[k] = x
 		}
-		ref, _ := v["$ref"].(string)
-		if !strings.HasPrefix(ref, "#/$defs/") {
-			if _, has := v["$ref"]; has {
-				out["$ref"] = v["$ref"]
-			}
+		if !isRef {
 			return out, nil
 		}
 		if slices.Contains(expanding, ref) {

@@ -2,6 +2,7 @@ package transforms
 
 import (
 	"regexp"
+	"strconv"
 	"strings"
 )
 
@@ -9,7 +10,7 @@ const DefaultDigitCutoff = 2025
 
 const amountPattern = `\d{1,3}(?:,\d{3})+|\d{1,2}(?:,\d{2})+,\d{3}|\d+`
 
-var numberRe = regexp.MustCompile(`([-−]?)(\b(?:` + amountPattern + `)|)(?:\.(\d+))?\b`)
+var numberRe = regexp.MustCompile(`([-−–]?)(\b(?:` + amountPattern + `)|)(?:\.(\d+))?\b`)
 
 func ExpandNumbers(loc *Locale, digitCutoff int) Transform {
 	l := orDefault(loc)
@@ -17,9 +18,13 @@ func ExpandNumbers(loc *Locale, digitCutoff int) Transform {
 		return rewrite(numberRe, text, func(s string, m []int) (string, int, bool) {
 			whole := group(s, m, 2)
 			frac := group(s, m, 3)
-			start := m[4]
+			start, signStart, prefix := m[4], m[0], ""
 			if whole == "" && !missingZero(s, start, frac) {
-				return "", 0, false
+				if frac == "" {
+					return "", 0, false
+				}
+				start++
+				prefix, signStart, whole, frac = s[m[0]:start], start, frac, ""
 			}
 			if structured(s, start, m[1]) {
 				return "", 0, false
@@ -30,7 +35,15 @@ func ExpandNumbers(loc *Locale, digitCutoff int) Transform {
 			if frac == "" && len(whole) == 1 && l.inSpelledDigits(s, start, m[1]) {
 				return "", 0, false
 			}
-			sign := l.sign(s, m[0], start)
+			if span, spanEnd, ok := l.yearSpan(s, m[0], start, m[1], whole, frac); ok {
+				return span, spanEnd, true
+			}
+			sign := prefix + l.sign(s, signStart, start)
+			if numberRange(s, signStart, start, m[1]) {
+				sign = l.RangeJoin
+			} else if s[signStart:start] == "–" {
+				sign = "–"
+			}
 			n, ok := parseWhole(whole)
 			leadingZero := len(whole) > 1 && whole[0] == '0' && !(frac == "" && n >= 1 && n <= 31 && l.nextToMonth(s, start, m[1]))
 			aboveCutoff := digitCutoff > 0 && n > uint64(digitCutoff) && !strings.Contains(whole, ",")
@@ -115,4 +128,43 @@ func (l *Locale) isMonth(word string) bool {
 		}
 	}
 	return false
+}
+
+var yearSpanRe = regexp.MustCompile(`^[-–](\d{4}|\d{2})\b`)
+
+func (l *Locale) yearSpan(s string, matchStart, start, end int, whole, frac string) (string, int, bool) {
+	y, _ := strconv.Atoi(whole)
+	if matchStart != start || frac != "" || len(whole) != 4 || y < 1100 || y > 2099 || !rangeStart(s, start) {
+		return "", 0, false
+	}
+	m := yearSpanRe.FindStringSubmatchIndex(s[end:])
+	if m == nil || numberContinues(s, end+m[1]) {
+		return "", 0, false
+	}
+	second := group(s[end:], m, 1)
+	n, _ := strconv.Atoi(second)
+	spoken := l.year(n)
+	if len(second) == 2 {
+		spoken = l.Below100[n]
+	}
+	return l.year(y) + l.RangeJoin + spoken, end + m[1], true
+}
+
+func numberContinues(s string, end int) bool {
+	r := runeAt(s, end)
+	return (r == '-' || r == '–' || r == '.' || r == ',' || r == '/' || r == ':') && isDigit(runeAt(s, end+len(string(r))))
+}
+
+func numberRange(s string, dash, start, end int) bool {
+	if dash == start || !isDigit(runeBefore(s, dash)) {
+		return false
+	}
+	low := dash
+	for isDigit(runeBefore(s, low)) || runeBefore(s, low) == ',' {
+		low--
+	}
+	if !rangeStart(s, low) || dash-low == 3 && end-start == 4 {
+		return false
+	}
+	return !numberContinues(s, end)
 }

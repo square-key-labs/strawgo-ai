@@ -90,11 +90,15 @@ type Call struct {
 	reason          string
 	transferring    bool
 	referOutcome    chan int
+	awaitingAnswer  bool
+	mediaState      MediaState
 
 	codecs atomic.Pointer[codecSet]
 
 	startedCh     chan struct{}
 	establishedCh chan struct{}
+	answerDone    chan struct{}
+	mediaCh       chan struct{}
 	done          chan struct{}
 	endOnce       sync.Once
 }
@@ -104,6 +108,7 @@ func newCall(e *Endpoint, dir Direction, server *sipgo.DialogServerSession, clie
 	if err != nil {
 		return nil, err
 	}
+	m.require = e.cfg.MediaEncryption == MediaEncryptionSRTP
 	c := &Call{
 		ep:            e,
 		params:        e.params,
@@ -112,6 +117,8 @@ func newCall(e *Endpoint, dir Direction, server *sipgo.DialogServerSession, clie
 		media:         m,
 		startedCh:     make(chan struct{}),
 		establishedCh: make(chan struct{}),
+		answerDone:    make(chan struct{}),
+		mediaCh:       make(chan struct{}, 1),
 		done:          make(chan struct{}),
 	}
 	c.codecs.Store(newCodecSet(nil))
@@ -165,6 +172,30 @@ func (c *Call) Header(name string) string {
 
 func (c *Call) MediaEncrypted() bool { return c.media.encrypted() }
 
+func (c *Call) MediaState() MediaState {
+	return MediaState{
+		Codec:     c.codecs.Load().send.name,
+		Encrypted: c.media.encrypted(),
+		Held:      c.media.remoteDirection() != dirSendRecv,
+	}
+}
+
+func (c *Call) mediaUpdated() {
+	c.refreshCodecs()
+	st := c.MediaState()
+	c.mu.Lock()
+	changed := st != c.mediaState
+	c.mediaState = st
+	c.mu.Unlock()
+	select {
+	case c.mediaCh <- struct{}{}:
+	default:
+	}
+	if cb := c.params.OnMediaChange; changed && cb != nil {
+		cb(c, st)
+	}
+}
+
 func (c *Call) CloseReason() string {
 	c.mu.Lock()
 	defer c.mu.Unlock()
@@ -206,12 +237,21 @@ func (c *Call) Answer() error {
 		_ = c.Reject(488, "Not Acceptable Here", nil)
 		return err
 	}
-	if err := c.server.RespondSDP(body); err != nil {
-		c.setAnswered()
+	err = c.server.RespondSDP(body)
+	close(c.answerDone)
+	c.mu.Lock()
+	ended := c.state == stateEnded
+	if !ended {
+		c.state = stateAnswered
+	}
+	c.mu.Unlock()
+	if ended {
+		return serializers.ErrCallEnded
+	}
+	if err != nil {
 		_ = c.hangup("answer failed")
 		return err
 	}
-	c.setAnswered()
 	c.established()
 	return nil
 }
@@ -292,6 +332,10 @@ func (c *Call) hangup(reason string) error {
 	c.state = stateEnded
 	headers := c.hangupHeaders
 	c.mu.Unlock()
+	if state == stateAnswering {
+		<-c.answerDone
+		state = stateAnswered
+	}
 	var err error
 	if state == stateAnswered {
 		ctx, cancel := context.WithTimeout(context.Background(), c.params.HangupTimeout)
@@ -370,6 +414,9 @@ func (c *Call) watchDialog() {
 
 func (c *Call) established() {
 	c.refreshCodecs()
+	c.mu.Lock()
+	c.mediaState = MediaState{Codec: c.codecs.Load().send.name, Encrypted: c.media.encrypted(), Held: c.media.remoteDirection() != dirSendRecv}
+	c.mu.Unlock()
 	pkts := make(chan rtpPacket, 64)
 	go c.readRTP(pkts)
 	go c.playout(pkts)
@@ -390,8 +437,9 @@ func (c *Call) onReInvite(req *sip.Request, tx sip.ServerTransaction) {
 	}
 	var body []byte
 	var err error
-	if len(req.Body()) == 0 {
-		body, err = c.media.offer(c.media.encrypted())
+	offered := len(req.Body()) == 0
+	if offered {
+		body, err = c.media.offer(c.media.encrypted() || c.media.require)
 	} else {
 		var desc sdpDesc
 		if desc, err = parseSDP(req.Body()); err == nil {
@@ -403,15 +451,41 @@ func (c *Call) onReInvite(req *sip.Request, tx sip.ServerTransaction) {
 		_ = tx.Respond(sip.NewResponseFromRequest(req, 488, "Not Acceptable Here", nil))
 		return
 	}
+	c.mu.Lock()
 	if ct := req.Contact(); ct != nil {
-		c.mu.Lock()
 		c.remoteTarget = ct.Address.Clone()
-		c.mu.Unlock()
 	}
-	c.refreshCodecs()
+	c.awaitingAnswer = offered
+	c.mu.Unlock()
 	res := sip.NewSDPResponseFromRequest(req, body)
 	res.AppendHeader(c.ep.currentContact())
 	_ = tx.Respond(res)
+	if !offered {
+		c.mediaUpdated()
+	}
+}
+
+func (c *Call) onAck(req *sip.Request, tx sip.ServerTransaction) {
+	if c.server != nil {
+		_ = c.server.ReadAck(req, tx)
+	}
+	c.mu.Lock()
+	pending := c.awaitingAnswer
+	c.awaitingAnswer = false
+	c.mu.Unlock()
+	if !pending || len(req.Body()) == 0 {
+		return
+	}
+	desc, err := parseSDP(req.Body())
+	if err == nil {
+		err = c.media.applyAnswer(desc)
+	}
+	if err != nil {
+		c.log.Warn("call %s answer in ACK: %v", c.CallID(), err)
+		go func() { _ = c.hangup("media negotiation failed") }()
+		return
+	}
+	c.mediaUpdated()
 }
 
 func (c *Call) readRTP(out chan<- rtpPacket) {
@@ -485,7 +559,15 @@ func (c *Call) playout(in <-chan rtpPacket) {
 			}
 			jb.push(p, time.Now())
 		case <-timer.C:
+		case <-c.mediaCh:
+			if rtpTimeout != nil {
+				rtpTimer.Reset(c.params.RTPTimeout)
+			}
 		case <-rtpTimeout:
+			if !c.media.remoteDirection().sends() {
+				rtpTimer.Reset(c.params.RTPTimeout)
+				continue
+			}
 			rtpTimeout = nil
 			c.log.Warn("call %s: no RTP for %v, closing", c.CallID(), c.params.RTPTimeout)
 			go func() { _ = c.hangup(RTPTimeoutReason) }()

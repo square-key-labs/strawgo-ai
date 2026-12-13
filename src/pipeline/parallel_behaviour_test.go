@@ -372,7 +372,6 @@ func TestServiceSwitcherFailoverOnlyWhenUnusable(t *testing.T) {
 		frames.ErrorCategoryConnectivity,
 		frames.ErrorCategoryServer,
 		frames.ErrorCategoryInvalidRequest,
-		frames.ErrorCategoryQuota,
 		frames.ErrorCategoryUnknown,
 	} {
 		mustQueue(t, task, frames.NewTextFrame("fail:"+string(category)))
@@ -384,7 +383,7 @@ func TestServiceSwitcherFailoverOnlyWhenUnusable(t *testing.T) {
 			t.Fatalf("%s marked the service unusable", category)
 		}
 	}
-	mustQueue(t, task, frames.NewTextFrame("fail:authentication"))
+	mustQueue(t, task, frames.NewTextFrame("fail:quota"))
 	expectSwitch(t, switched, s2)
 	mustQueue(t, task, frames.NewTextFrame("x"))
 	mustQueue(t, task, frames.NewTextFrame("fail:configuration"))
@@ -1227,5 +1226,36 @@ func TestLateEagerTranscriptDoesNotSpeculateInNextTurn(t *testing.T) {
 	r.end(t)
 	if len(calls) != before {
 		t.Fatalf("a new turn with no speech yet started a speculative inference from the previous turn's eager transcript: %q", calls[len(calls)-1])
+	}
+}
+
+func TestServiceSwitcherFailoverOnQuotaWhenOnlyWhenUnusable(t *testing.T) {
+	if got := frames.ClassifyHTTPStatus(402); got != frames.ErrorCategoryQuota {
+		t.Fatalf("402 classified as %s", got)
+	}
+	s1 := newProbe("primary", categorizedTagger("primary"))
+	s2 := newProbe("backup", categorizedTagger("backup"))
+	sw := NewServiceSwitcher([]processors.FrameProcessor{s1, s2}, FailoverSwitchStrategy{SwitchOnlyWhenUnusable: true})
+	switched := make(chan processors.FrameProcessor, 4)
+	sw.OnServiceSwitched(func(p processors.FrameProcessor) { switched <- p })
+	post := newProbe("post", nil)
+	cfg := DefaultPipelineTaskConfig()
+	cfg.ProcessorUnusablePolicy = ProcessorUnusableEnd
+	task := NewPipelineTaskWithConfig(NewPipeline([]processors.FrameProcessor{sw, post}), cfg)
+	errs := make(chan error, 16)
+	task.OnError(func(err error) { errs <- err })
+	done := runTask(task, context.Background())
+
+	mustQueue(t, task, frames.NewTextFrame("fail:"+string(frames.ClassifyHTTPStatus(402))))
+	expectSwitch(t, switched, s2)
+	if sw.ServiceUsable(s1) {
+		t.Fatal("primary still usable after a 402")
+	}
+	mustQueue(t, task, frames.NewTextFrame("fail:"+string(frames.ClassifyHTTPStatus(402))))
+	expectTaskError(t, errs)
+	select {
+	case <-done:
+	case <-time.After(waitLimit):
+		t.Fatal("ProcessorUnusablePolicy=End did not end the task once no service was usable")
 	}
 }

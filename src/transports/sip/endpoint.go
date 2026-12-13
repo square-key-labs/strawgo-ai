@@ -27,7 +27,10 @@ const (
 	MediaEncryptionSRTP
 )
 
-const unregisterTimeout = 2 * time.Second
+const (
+	unregisterTimeout = 2 * time.Second
+	registerRetry     = 20 * time.Second
+)
 
 var (
 	ErrSRTPRequired  = errors.New("sip: the far end did not accept SRTP")
@@ -40,6 +43,7 @@ type Registration struct {
 	Username  string
 	Password  string
 	Expiry    time.Duration
+	OnChange  func(registered bool, err error)
 }
 
 type TLSConfig struct {
@@ -350,9 +354,7 @@ func (e *Endpoint) register(ctx context.Context) error {
 	if err != nil {
 		return fmt.Errorf("sip: register: %w", err)
 	}
-	e.mu.Lock()
-	e.registered = true
-	e.mu.Unlock()
+	e.setRegistered(true, nil)
 	e.log.Info("registered %s@%s via %s", r.Username, r.Domain, r.Registrar)
 	e.regDone = make(chan struct{})
 	go e.keepRegistered(expiry)
@@ -391,12 +393,47 @@ func (e *Endpoint) sendRegister(ctx context.Context, expiry time.Duration) (time
 	if res.StatusCode != sip.StatusOK {
 		return 0, fmt.Errorf("registrar answered %d %s", res.StatusCode, res.Reason)
 	}
-	if h := res.GetHeader("Expires"); h != nil {
-		if v, err := strconv.Atoi(strings.TrimSpace(h.Value())); err == nil && v > 0 {
-			expiry = time.Duration(v) * time.Second
+	return grantedExpiry(res, req.Contact(), expiry), nil
+}
+
+func grantedExpiry(res *sip.Response, ours *sip.ContactHeader, requested time.Duration) time.Duration {
+	seconds := func(v string) (time.Duration, bool) {
+		n, err := strconv.Atoi(strings.TrimSpace(v))
+		return time.Duration(n) * time.Second, err == nil && n > 0
+	}
+	for _, h := range res.GetHeaders("Contact") {
+		for _, v := range strings.Split(h.Value(), ",") {
+			var uri sip.Uri
+			params := sip.NewParams()
+			if _, err := sip.ParseAddressValue(strings.TrimSpace(v), &uri, &params); err != nil || ours == nil {
+				continue
+			}
+			if uri.User != ours.Address.User || !strings.EqualFold(uri.Host, ours.Address.Host) || uri.Port != ours.Address.Port {
+				continue
+			}
+			if exp, ok := params.Get("expires"); ok {
+				if d, ok := seconds(exp); ok {
+					return d
+				}
+			}
 		}
 	}
-	return expiry, nil
+	if h := res.GetHeader("Expires"); h != nil {
+		if d, ok := seconds(h.Value()); ok {
+			return d
+		}
+	}
+	return requested
+}
+
+func (e *Endpoint) setRegistered(ok bool, err error) {
+	e.mu.Lock()
+	changed := e.registered != ok
+	e.registered = ok
+	e.mu.Unlock()
+	if cb := e.cfg.Registration.OnChange; changed && cb != nil {
+		cb(ok, err)
+	}
 }
 
 func (e *Endpoint) registerOnce(ctx context.Context, req *sip.Request) (*sip.Response, error) {
@@ -418,7 +455,7 @@ func (e *Endpoint) keepRegistered(expiry time.Duration) {
 			return
 		case <-time.After(wait):
 		}
-		ctx, cancel := context.WithTimeout(e.ctx, 32*time.Second)
+		ctx, cancel := context.WithTimeout(e.ctx, min(max(expiry-wait, 2*time.Second), 32*time.Second))
 		next, err := e.sendRegister(ctx, e.cfg.Registration.Expiry)
 		cancel()
 		if err != nil {
@@ -426,9 +463,11 @@ func (e *Endpoint) keepRegistered(expiry time.Duration) {
 				return
 			}
 			e.log.Warn("re-register: %v", err)
-			expiry = 20 * time.Second
+			e.setRegistered(false, err)
+			expiry = min(expiry, registerRetry)
 			continue
 		}
+		e.setRegistered(true, nil)
 		expiry = next
 	}
 }
@@ -512,8 +551,8 @@ func noCall(req *sip.Request, tx sip.ServerTransaction) {
 }
 
 func (e *Endpoint) onAck(req *sip.Request, tx sip.ServerTransaction) {
-	if c := e.callFor(req); c != nil && c.server != nil {
-		_ = c.server.ReadAck(req, tx)
+	if c := e.callFor(req); c != nil {
+		c.onAck(req, tx)
 	}
 }
 
@@ -672,10 +711,6 @@ func (e *Endpoint) Dial(ctx context.Context, target string, opts DialOptions) (*
 	if err != nil {
 		_ = c.hangup(LocalHangup)
 		return nil, err
-	}
-	if e.cfg.MediaEncryption == MediaEncryptionSRTP && !c.media.encrypted() {
-		_ = c.hangup(LocalHangup)
-		return nil, ErrSRTPRequired
 	}
 	c.established()
 	return c, nil

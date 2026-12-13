@@ -3,6 +3,7 @@ package flows_test
 import (
 	"context"
 	"errors"
+	"fmt"
 	"sort"
 	"strings"
 	"sync"
@@ -1081,5 +1082,146 @@ func TestNodeEnteredEventAndFrame(t *testing.T) {
 	}
 	if f := sent[0]; f.Parent != "verify" || f.NodeMetadata["step"] != float64(1) {
 		t.Fatalf("first frame = %+v", f)
+	}
+}
+
+const probeTask = `"task_messages":[{"role":"developer","content":"x"}]`
+
+func transitionOnly(name, to string) string {
+	return fmt.Sprintf(`{"name":%q,"description":"d","transition_only":true,"transition_to":%s}`, name, to)
+}
+
+func TestSubflowValidationEdgeCases(t *testing.T) {
+	tm, fn := probeTask, transitionOnly
+	sub := `"flows":{"v":{"initial_node":"c","nodes":{"c":{` + tm + `,"functions":[` + fn("ok", `"return"`) + `]}}}}`
+	cases := []struct{ name, doc, wantErr string }{
+		{"return_to a flow node", `{"initial_node":"a",` + sub + `,"nodes":{"a":{"flow":"v","return_to":"b"},"b":{"flow":"v","return_to":"z"},"z":{` + tm + `}}}`, ""},
+		{"return_to self", `{"initial_node":"a",` + sub + `,"nodes":{"a":{"flow":"v","return_to":"a"}}}`, ""},
+		{"missing flow", `{"initial_node":"a",` + sub + `,"nodes":{"a":{"flow":"nope","return_to":"z"},"q":{"flow":"v","return_to":"z"},"z":{` + tm + `,"functions":[` + fn("g", `"q"`) + `,` + fn("h", `"a"`) + `]}}}`, "unknown flow"},
+		{"flow without flows", `{"initial_node":"a","nodes":{"a":{"flow":"nope"}}}`, "no flows"},
+		{"missing return_to", `{"initial_node":"a",` + sub + `,"nodes":{"a":{"flow":"v"}}}`, "needs a return_to"},
+		{"unknown return_to", `{"initial_node":"a",` + sub + `,"nodes":{"a":{"flow":"v","return_to":"zz"}}}`, "unknown node"},
+		{"nested", `{"initial_node":"a","flows":{"v":{"initial_node":"c","nodes":{"c":{"flow":"v"}}}},"nodes":{"a":{"flow":"v"}}}`, "cannot do"},
+		{"dot", `{"initial_node":"a.c",` + sub + `,"nodes":{"a.c":{` + tm + `,"functions":[` + fn("g", `"a"`) + `]},"a":{"flow":"v","return_to":"a.c"}}}`, "'.'"},
+		{"global collides with subflow function", `{"initial_node":"a","global_functions":[` + fn("ok", `"a"`) + `],` + sub + `,"nodes":{"a":{"flow":"v","return_to":"a"}}}`, "global"},
+		{"return outside subflow", `{"initial_node":"a",` + sub + `,"nodes":{"a":{"flow":"v","return_to":"z"},"z":{` + tm + `,"functions":[` + fn("g", `"return"`) + `]}}}`, "unknown node"},
+		{"inner escapes to parent node", `{"initial_node":"a","flows":{"v":{"initial_node":"c","nodes":{"c":{` + tm + `,"functions":[` + fn("ok", `"z"`) + `]}}}},"nodes":{"a":{"flow":"v"},"z":{` + tm + `}}}`, "unknown node"},
+		{"node named return in parent", `{"initial_node":"a",` + sub + `,"nodes":{"a":{"flow":"v","return_to":"return"},"return":{` + tm + `}}}`, ""},
+		{"branch return", `{"initial_node":"a","flows":{"v":{"initial_node":"c","nodes":{"c":{` + tm + `,"functions":[{"name":"pick","transition_to":{"field":"k","cases":{"x":"return","y":"c"},"default":"return"}}]}}}},"nodes":{"a":{"flow":"v","return_to":"z"},"z":{` + tm + `}}}`, ""},
+		{"empty flow with return_to", `{"initial_node":"a",` + sub + `,"nodes":{"a":{"flow":"","return_to":"z"},"q":{"flow":"v","return_to":"z"},"z":{` + tm + `,"functions":[` + fn("g", `"q"`) + `]}}}`, "return_to"},
+		{"flow node with task messages", `{"initial_node":"a",` + sub + `,"nodes":{"a":{"flow":"v","return_to":"z",` + tm + `},"z":{` + tm + `}}}`, "takes only"},
+		{"unused flow", `{"initial_node":"z",` + sub + `,"nodes":{"z":{` + tm + `}}}`, "not run"},
+		{"flow initial missing", `{"initial_node":"a","flows":{"v":{"initial_node":"nope","nodes":{"c":{` + tm + `}}}},"nodes":{"a":{"flow":"v"}}}`, "initial_node"},
+	}
+	noop := func(ctx context.Context, args flows.Args, m *flows.Manager) (any, *flows.Node, error) {
+		return nil, nil, nil
+	}
+	reg := flows.Registry{Handlers: map[string]flows.Handler{"pick": noop}}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			_, err := flows.LoadJSON([]byte(c.doc), reg)
+			switch {
+			case c.wantErr == "" && err != nil:
+				t.Fatalf("unexpected error: %v", err)
+			case c.wantErr != "" && err == nil:
+				t.Fatalf("no error, want %q", c.wantErr)
+			case c.wantErr != "" && !strings.Contains(err.Error(), c.wantErr):
+				t.Fatalf("error %v lacks %q", err, c.wantErr)
+			}
+		})
+	}
+}
+
+func TestSetNodeFromOnNodeEnteredChains(t *testing.T) {
+	c := &flows.Node{Name: "c", TaskMessages: []llm.Message{llm.Developer("c")}, WaitForUser: true}
+	b := &flows.Node{Name: "b", TaskMessages: []llm.Message{llm.Developer("b")}, WaitForUser: true}
+	a := &flows.Node{Name: "a", TaskMessages: []llm.Message{llm.Developer("a")}, WaitForUser: true}
+	next := map[string]*flows.Node{"a": b, "b": c}
+	var mu sync.Mutex
+	var got []string
+	reachedC := make(chan struct{})
+	h := newHarness(t, newFakeProvider(nil), func(cfg *flows.Config) {
+		cfg.OnNodeEntered = func(m *flows.Manager, e flows.NodeEntered) {
+			mu.Lock()
+			got = append(got, e.PreviousNode+">"+e.Node+"@"+m.CurrentNode())
+			mu.Unlock()
+			m.State().Set("last", e.Node)
+			if n := next[e.Node]; n != nil {
+				if err := m.SetNode(context.Background(), n); err != nil {
+					t.Errorf("SetNode from OnNodeEntered: %v", err)
+				}
+				return
+			}
+			close(reachedC)
+		}
+	})
+	initialized := make(chan error, 1)
+	go func() { initialized <- h.manager.Initialize(context.Background(), a) }()
+	waitClosed(t, reachedC, "the chain to reach c")
+	select {
+	case err := <-initialized:
+		if err != nil {
+			t.Fatalf("Initialize: %v", err)
+		}
+	case <-time.After(waitLimit):
+		t.Fatal("Initialize hung")
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	if want := []string{">a@a", "a>b@b", "b>c@c"}; !equal(got, want) {
+		t.Fatalf("node-entered events = %v, want %v", got, want)
+	}
+	if last, _ := h.manager.State().Get("last"); last != "c" || h.manager.CurrentNode() != "c" {
+		t.Fatalf("ended in %q (state %v)", h.manager.CurrentNode(), last)
+	}
+}
+
+type recordingTask struct {
+	flows.Task
+	record func(string)
+}
+
+func (r recordingTask) QueueFrames(list []frames.Frame) error {
+	for _, f := range list {
+		r.record(f.Name())
+	}
+	return r.Task.QueueFrames(list)
+}
+
+func TestNodeEnteredOrderAgainstNodeFramesAndActions(t *testing.T) {
+	var mu sync.Mutex
+	var got []string
+	record := func(s string) {
+		mu.Lock()
+		got = append(got, s)
+		mu.Unlock()
+	}
+	posted := make(chan struct{})
+	node := &flows.Node{
+		Name:         "N",
+		RoleMessage:  "role",
+		TaskMessages: []llm.Message{llm.Developer("task")},
+		PreActions:   []flows.Action{flows.Custom{Type: "rec", Params: map[string]any{"id": "pre"}}},
+		PostActions:  []flows.Action{flows.Custom{Type: "rec", Params: map[string]any{"id": "post"}}},
+	}
+	h := newHarness(t, newFakeProvider(nil), func(c *flows.Config) {
+		c.Task = recordingTask{Task: c.Task, record: record}
+		c.Actions = map[string]flows.ActionHandler{"rec": func(ctx context.Context, a flows.Custom, m *flows.Manager) error {
+			id, _ := a.Params["id"].(string)
+			record(id)
+			if id == "post" {
+				close(posted)
+			}
+			return nil
+		}}
+		c.OnNodeEntered = func(m *flows.Manager, e flows.NodeEntered) { record("entered:" + e.Node) }
+	})
+	h.initialize(t, node)
+	waitClosed(t, posted, "post action")
+	mu.Lock()
+	defer mu.Unlock()
+	want := []string{"pre", "LLMUpdateSettingsFrame", "LLMMessagesAppendFrame", "LLMSetToolsFrame", "entered:N", "FlowNodeEnteredFrame", "LLMRunFrame", "post"}
+	if !equal(got, want) {
+		t.Fatalf("order = %v\nwant    %v", got, want)
 	}
 }

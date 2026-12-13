@@ -365,7 +365,7 @@ func (s *RealtimeSTTService) onMessage(sink stt.Sink, raw []byte) {
 		}
 	case "error":
 		category := errorEventCategory(&msg)
-		refused := category.IsPermanent()
+		refused := category != frames.ErrorCategoryQuota && category.IsPermanent()
 		sink.Error(&sarvamError{msg: "realtime: " + string(raw), category: category}, refused)
 		if refused {
 			if session := s.session.Load(); session != nil {

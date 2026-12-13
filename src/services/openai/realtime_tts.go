@@ -44,6 +44,7 @@ type RealtimeTTSConfig struct {
 }
 
 type rtSentence struct {
+	seq        uint64
 	id         string
 	contextID  string
 	responseID string
@@ -70,6 +71,7 @@ type RealtimeTTSService struct {
 	responses map[string]*rtSentence
 	model     string
 	speed     float64
+	seq       uint64
 }
 
 func NewRealtimeTTSService(config RealtimeTTSConfig) *RealtimeTTSService {
@@ -126,7 +128,8 @@ func (s *RealtimeTTSService) endpoint() (string, http.Header) {
 
 func (s *RealtimeTTSService) sessionUpdate() map[string]any {
 	return map[string]any{
-		"type": "session.update",
+		"type":     "session.update",
+		"event_id": tts.NewContextID(),
 		"session": map[string]any{
 			"type":              "realtime",
 			"output_modalities": []string{"audio"},
@@ -241,6 +244,8 @@ func (s *RealtimeTTSService) Speak(contextID, text string) error {
 		c = &rtContext{}
 		s.contexts[contextID] = c
 	}
+	s.seq++
+	sentence.seq = s.seq
 	c.order = append(c.order, sentence)
 	s.pending[sentence.id] = sentence
 	s.mu.Unlock()
@@ -289,7 +294,7 @@ func (s *RealtimeTTSService) Cancel(contextID string) error {
 }
 
 func (s *RealtimeTTSService) cancelResponse(responseID string) error {
-	return s.send(map[string]string{"type": "response.cancel", "response_id": responseID})
+	return s.send(map[string]string{"type": "response.cancel", "event_id": tts.NewContextID(), "response_id": responseID})
 }
 
 func (s *RealtimeTTSService) abandonAll() {
@@ -450,7 +455,15 @@ func (s *RealtimeTTSService) onError(evt rtEvent) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.sink.Error(fmt.Errorf("openai realtime TTS error [%s]: %s", evt.Error.Code, evt.Error.Message), false)
-	if sentence := s.pending[evt.Error.EventID]; sentence != nil {
+	sentence := s.pending[evt.Error.EventID]
+	if evt.Error.EventID == "" {
+		for _, p := range s.pending {
+			if sentence == nil || p.seq < sentence.seq {
+				sentence = p
+			}
+		}
+	}
+	if sentence != nil {
 		s.finishLocked(sentence)
 	}
 }

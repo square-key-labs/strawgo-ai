@@ -362,3 +362,51 @@ func TestRealtimeTTSSpeedUpdateSendsSessionUpdate(t *testing.T) {
 		t.Fatalf("speed = %v", output["speed"])
 	}
 }
+
+func TestRealtimeTTSErrorWithoutEventIDEndsOldestPendingSentence(t *testing.T) {
+	fake, s, up, down := newRealtimeRig(t, RealtimeTTSConfig{})
+	_ = s.QueueFrame(frames.NewLLMFullResponseStartFrame(), frames.Downstream)
+	_ = s.QueueFrame(frames.NewLLMTextFrame("Bad. Good. "), frames.Downstream)
+	_ = s.QueueFrame(frames.NewLLMFullResponseEndFrame(), frames.Downstream)
+	creates := fake.waitCreates(t, 2)
+	fake.write(t, `{"type":"error","error":{"type":"invalid_request_error","code":"invalid_value","message":"bad"}}`)
+	good := fake.created(t, creates[1])
+	fake.delta(t, good, 2, 480)
+	began := time.Now()
+	fake.done(t, good, "completed")
+	eventually(t, "turn end", func() bool { return countOf[*frames.LLMFullResponseEndFrame](down.frames()) == 1 })
+	if d := time.Since(began); d > time.Second {
+		t.Fatalf("context ended by the stop timeout after %v", d)
+	}
+	if !bytes.Equal(audioBytes(down.frames()), bytes.Repeat([]byte{2}, 480)) {
+		t.Fatalf("audio = %v", audioBytes(down.frames()))
+	}
+	if countOf[*frames.ErrorFrame](up.frames()) != 1 {
+		t.Fatalf("expected one error")
+	}
+}
+
+func TestRealtimeTTSRejectedSessionUpdateLeavesSentencesAlone(t *testing.T) {
+	fake, s, up, down := newRealtimeRig(t, RealtimeTTSConfig{})
+	_ = s.QueueFrame(frames.NewTTSSpeakFrame("Hello."), frames.Downstream)
+	create := fake.waitCreates(t, 1)[0]
+	speed := 9.0
+	_ = s.QueueFrame(frames.NewTTSUpdateSettingsFrame(frames.TTSSettings{Speed: &speed}), frames.Downstream)
+	eventually(t, "second session.update", func() bool { return len(fake.ofType("session.update")) == 2 })
+	update := fake.ofType("session.update")[1]
+	if update["event_id"] == nil || update["event_id"] == "" {
+		t.Fatalf("session.update has no event_id: %v", update)
+	}
+	fake.write(t, `{"type":"error","error":{"type":"invalid_request_error","code":"invalid_value","message":"speed","event_id":%q}}`, update["event_id"])
+	eventually(t, "error", func() bool { return countOf[*frames.ErrorFrame](up.frames()) == 1 })
+	id := fake.created(t, create)
+	fake.delta(t, id, 5, 480)
+	fake.done(t, id, "completed")
+	eventually(t, "stopped", func() bool { return countOf[*frames.TTSStoppedFrame](down.frames()) == 1 })
+	if !bytes.Equal(audioBytes(down.frames()), bytes.Repeat([]byte{5}, 480)) {
+		t.Fatalf("the rejected session.update ended the sentence: audio = %d bytes", len(audioBytes(down.frames())))
+	}
+	if n := len(fake.ofType("response.cancel")); n != 0 {
+		t.Fatalf("cancels = %d", n)
+	}
+}

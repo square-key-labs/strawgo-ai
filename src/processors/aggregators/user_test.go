@@ -1799,3 +1799,59 @@ func TestRealtimeAppendedMessageReachesTheServiceAndIsAnswered(t *testing.T) {
 		t.Fatalf("context user messages = %q", got)
 	}
 }
+
+func appendThenRunAtCallStart(t *testing.T) ([]string, []string) {
+	t.Helper()
+	mock := newRealtimeMock(t)
+	svc := openai_realtime.NewLLMService(openai_realtime.LLMConfig{APIKey: "k", Endpoint: "ws" + strings.TrimPrefix(mock.server.URL, "http")})
+	pair := NewContextAggregatorPair(llm.NewContext(), ContextAggregatorPairParams{})
+	cfg := pipeline.DefaultPipelineTaskConfig()
+	cfg.CancelOnIdleTimeout = false
+	task := pipeline.NewPipelineTaskWithConfig(pipeline.NewPipeline([]processors.FrameProcessor{pair.User(), svc, pair.Assistant()}), cfg)
+	done := make(chan struct{})
+	go func() {
+		_ = task.Run(context.Background())
+		close(done)
+	}()
+	defer func() {
+		task.Cancel()
+		<-done
+	}()
+
+	for deadline := time.Now().Add(3 * time.Second); ; time.Sleep(5 * time.Millisecond) {
+		mock.mu.Lock()
+		opened := len(mock.events) > 0
+		mock.mu.Unlock()
+		if opened {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("session never opened")
+		}
+	}
+	time.Sleep(50 * time.Millisecond)
+
+	_ = task.QueueFrame(frames.NewLLMMessagesAppendFrame([]llm.Message{llm.User("greet the caller in French")}, false))
+	_ = task.QueueFrame(frames.NewLLMRunFrame())
+
+	for deadline := time.Now().Add(2 * time.Second); time.Now().Before(deadline); time.Sleep(5 * time.Millisecond) {
+		if s := mock.summary(); len(s) > 0 && s[len(s)-1] == "response" {
+			time.Sleep(100 * time.Millisecond)
+			break
+		}
+	}
+	return mock.summary(), userMessages(pair.Context())
+}
+
+func TestRealtimeMessageAppendedBeforeTheFirstRunIsNeverLost(t *testing.T) {
+	want := []string{"user:greet the caller in French", "response"}
+	for i := 0; i < 20; i++ {
+		got, recorded := appendThenRunAtCallStart(t)
+		if !slices.Equal(got, want) {
+			t.Fatalf("run %d: realtime service got %q, want %q", i, got, want)
+		}
+		if len(recorded) != 1 {
+			t.Fatalf("run %d: context user messages = %q", i, recorded)
+		}
+	}
+}

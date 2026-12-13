@@ -253,8 +253,13 @@ func (s *STTService) Connect(ctx context.Context, sink stt.Sink) error {
 		meta.UserTurnStrategies = &strategies
 		sink.Push(meta, frames.Downstream)
 	}
+	queueSize := 0
+	if s.resume != nil {
+		queueSize = maxHeldMessages
+	}
 	session := reconnect.New(reconnect.Config{
 		Name:          "SonioxSTT",
+		QueueSize:     queueSize,
 		Endpoint:      s.endpoint,
 		OnOpen:        s.onOpen,
 		OnMessage:     s.onRawMessage,

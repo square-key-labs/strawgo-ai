@@ -1,6 +1,7 @@
 package deepgram
 
 import (
+	"strings"
 	"sync"
 
 	"github.com/square-key-labs/strawgo-ai/src/llm"
@@ -28,6 +29,7 @@ func llmOptions(cfg LLMConfig) []openaicompat.Option {
 		openaicompat.WithPath("/think"),
 		openaicompat.WithAuthHeader("Authorization", "Token "),
 		openaicompat.WithoutDeveloperRole(),
+		openaicompat.WithMessageTransform(flattenTextParts),
 		openaicompat.WithBodyHook(func(body map[string]any, _ llm.Settings) {
 			for _, field := range unsupportedThinkFields {
 				if _, ok := body[field]; !ok {
@@ -43,6 +45,27 @@ func llmOptions(cfg LLMConfig) []openaicompat.Option {
 			}
 		}),
 	}
+}
+
+func flattenTextParts(msgs []openaicompat.Message, _ llm.Settings) []openaicompat.Message {
+	for i, m := range msgs {
+		parts, ok := m.Content.([]openaicompat.ContentPart)
+		if !ok {
+			continue
+		}
+		var text strings.Builder
+		for _, p := range parts {
+			if p.Type != "text" {
+				ok = false
+				break
+			}
+			text.WriteString(p.Text)
+		}
+		if ok {
+			msgs[i].Content = text.String()
+		}
+	}
+	return msgs
 }
 
 func resolveLLM(cfg LLMConfig) (openaicompat.Config, llm.Settings) {

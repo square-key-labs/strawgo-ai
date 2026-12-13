@@ -240,10 +240,13 @@ What it handles at runtime:
 | `LLMMessagesAppendFrame` | Messages are sent as items; the reply comes when the context returns upstream from the assistant aggregator. |
 | `LLMSetToolsFrame` | Tools are replaced with a `session.update`, without reconnecting. |
 | `LLMUpdateSettingsFrame` | `SystemInstruction`, and `Extra` keys `voice`, `speed`, `truncation`, `interrupt_on_speech`, `interrupt_min_words`, `interrupt_phrases`, `acknowledgment_phrases`, are sent as a `session.update`. |
-| `InterruptionFrame` or user speech | The reply is cancelled and the played part of the assistant item is kept (`conversation.item.truncate`). |
-| function call | Results are sent back, then the reply continues as a tool continuation. A result that arrives after a newer reply started is reported in a new reply. |
+| `LLMContextFrame` with tools | When the context's tools differ from the current ones, they are sent with a `session.update`. |
+| `InterruptionFrame` or user speech | The reply is cancelled, its late audio, text and tool calls are dropped, and the played part of the assistant item is kept (`conversation.item.truncate`). |
+| function call | Results are sent back, then the reply continues as a tool continuation. A result that arrives after a newer reply or user speech started is reported in a new reply that names the call. |
 
-Token usage from `response.done` is emitted as usage metrics when they are enabled. After a reconnect the history is replayed without asking for a new reply; Pipecat's service does not reconnect.
+Token usage from `response.done` is emitted as usage metrics when they are enabled. Interim transcripts carry the whole utterance so far. Errors tied to a request are handled as Pipecat does: busy and refused-continuation errors retry or fall back, a refused cancel for a reply that already ended is ignored, other event errors are reported and session errors end the session.
+
+After a reconnect the history is replayed without asking for a new reply. A tool call still running is sent to the new session with its result once it finishes, followed by a reply. Pipecat's service does not reconnect.
 
 ## Change instructions during a call
 

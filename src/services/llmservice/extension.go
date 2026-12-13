@@ -188,9 +188,13 @@ func (s *Service) pushThrough(frame frames.Frame, direction frames.FrameDirectio
 		}
 		out = next
 	}
+	own := false
+	if ef, ok := frame.(*frames.ErrorFrame); ok && direction == frames.Upstream {
+		own = s.isOwnError(ef)
+	}
 	var err error
 	for _, fr := range out {
-		if ef, ok := fr.(*frames.ErrorFrame); ok && direction == frames.Upstream && s.isOwnError(ef) {
+		if ef, ok := fr.(*frames.ErrorFrame); ok && direction == frames.Upstream && own {
 			err = errors.Join(err, s.BaseProcessor.PushErrorFrame(ef))
 			continue
 		}

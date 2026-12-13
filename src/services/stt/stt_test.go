@@ -779,3 +779,36 @@ func TestSpeakerRunsFallBackToOneUnsplitTranscript(t *testing.T) {
 		t.Fatal("finalized must follow the transcript and mark only its last run")
 	}
 }
+
+func TestFinalizedTranscriptAfterSpeechResumedIsNotFinalized(t *testing.T) {
+	p := newFakeStream()
+	r := newRig(t, NewStreaming("stt", p, Options{}), nil)
+	s := p.getSink(t)
+	speechTurn(t, r)
+	r.send(frames.NewVADUserStartedSpeakingFrame(0.2))
+	r.systemBarrier(t)
+	s.Transcript(Transcript{Text: "first half", Final: true, Finalized: true})
+	fs := r.down.waitFor(t, "transcript", atLeast[*frames.TranscriptionFrame](1))
+	if f := ofType[*frames.TranscriptionFrame](fs)[0]; f.Finalized {
+		t.Fatalf("finalize confirmation that arrived after the user resumed speaking still marked the transcript Finalized=%v (upstream drops the pending finalize on VAD start)", f.Finalized)
+	}
+}
+
+func TestSecondFinalizeConfirmationIsNotFinalizedAgain(t *testing.T) {
+	p := newFakeStream()
+	r := newRig(t, NewStreaming("stt", p, Options{}), nil)
+	s := p.getSink(t)
+	speechTurn(t, r)
+	s.Transcript(Transcript{Text: "one", Final: true, Finalized: true})
+	s.Transcript(Transcript{Text: "two", Final: true, Finalized: true})
+	fs := r.down.waitFor(t, "transcripts", atLeast[*frames.TranscriptionFrame](2))
+	n := 0
+	for _, f := range ofType[*frames.TranscriptionFrame](fs) {
+		if f.Finalized {
+			n++
+		}
+	}
+	if n != 1 {
+		t.Fatalf("one finalize request produced %d finalized transcripts", n)
+	}
+}

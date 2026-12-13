@@ -53,7 +53,8 @@ defer ep.Close()
 
 - `Endpoint.Dial(ctx, target, sip.DialOptions{Headers: ...})` places a call. `target` is a SIP URI, or a bare user that is sent to the registration domain.
 - The handler returns when the call is over; the endpoint hangs up for you if it has not ended.
-- `Endpoint.Close` hangs up every call, then unregisters.
+- `Endpoint.Close` hangs up every call, then unregisters. A call closed after our 200 OK but before the caller's ACK gets its BYE once the ACK arrives or the INVITE transaction times out (64 x T1, 32 s by default), as RFC 3261 section 15 requires; `Close` waits for it.
+- Registration: the refresh interval comes from the `expires` parameter of our Contact in the registrar's 200, then its `Expires` header, then `Registration.Expiry`. The binding is refreshed at three quarters of that time. A failed refresh makes `Endpoint.Registered()` false and calls `Registration.OnChange(false, err)`; it is retried after at most 20 s, and success calls `OnChange(true, nil)`.
 
 ### Call control
 
@@ -68,6 +69,7 @@ defer ep.Close()
 | No media | `Params.RTPTimeout` hangs up with reason `rtp timeout` |
 | SIP INFO received | `Params.OnSIPInfo(call, sip.Info{ContentType, Body})` |
 | Encryption state | `Call.MediaEncrypted()` |
+| Media changed by re-INVITE (hold, resume, codec, encryption) | `Params.OnMediaChange(call, sip.MediaState{Codec, Encrypted, Held})`; current value from `Call.MediaState()` |
 
 A transfer succeeds only when the far end accepts the REFER and its NOTIFY reports a 2xx final status. A refused transfer leaves the call up and returns an error; a transfer with no outcome before `Params.TransferTimeout` returns `serializers.ErrTransferOutcomeUnknown`. After a successful transfer the call ends with reason `transferred` and the pipeline ends with `EndFrame`.
 
@@ -75,8 +77,11 @@ A transfer succeeds only when the far end accepts the REFER and its NOTIFY repor
 
 - Codecs: PCMU and PCMA at 8 kHz, converted to and from the pipeline rate with Strawgo's G.711 codec and resampler. No Opus, no cgo.
 - A re-INVITE that changes codec is answered and audio continues on the new codec.
+- A re-INVITE without SDP gets our offer in the 200; the answer in the ACK is applied. An unusable answer in the ACK hangs up the call.
+- Hold: the SDP direction is honoured (RFC 3264). A `sendonly` offer gets `recvonly`, `inactive` gets `inactive`, `recvonly` gets `sendonly`; `c=0.0.0.0` counts as inactive. While the far end does not receive, the bot sends no RTP. While it does not send, `Params.RTPTimeout` is suspended. A `sendrecv` re-INVITE resumes both. `MediaState.Held` is true whenever the far end's direction is not `sendrecv`.
+- Answers keep one m-line per offered m-line; non-audio streams are rejected with port 0. The answer uses the offer's profile (`RTP/AVP`, `RTP/SAVP`, `RTP/SAVPF`).
 - Jitter buffer: fixed, 40 ms by default (`Params.JitterBufferMin`), and rebased when a packet is more than `Params.JitterBufferMax` (60 ms) early or 20 ms late. `Params.DisableJitterBuffer` turns it off.
-- DTMF: RFC 4733 `telephone-event` both ways. Received digits arrive as `InputDTMFFrame`; `OutputDTMFFrame` and `OutputDTMFUrgentFrame` are sent as events.
+- DTMF: RFC 4733 `telephone-event` both ways. Received digits arrive as `InputDTMFFrame`, once per event even when end packets are retransmitted late (the last 8 event timestamps are remembered); `OutputDTMFFrame` and `OutputDTMFUrgentFrame` are sent as events.
 - `InterruptionFrame` drops queued audio at once; the line carries silence until the next reply.
 
 ### SRTP
@@ -86,7 +91,10 @@ A transfer succeeds only when the far end accepts the REFER and its NOTIFY repor
 | `MediaEncryptionNone` (default) | offers RTP | accepted | accepted and encrypted |
 | `MediaEncryptionSRTP` | offers `RTP/SAVP`; hangs up and returns `ErrSRTPRequired` if the answer is plain | refused with 488 | accepted and encrypted |
 
-Only `AES_CM_128_HMAC_SHA1_80` with SDES keys is supported. Replay protection is on for received SRTP (64-packet window): a replayed packet is dropped.
+- Re-INVITEs follow the same rules. With `MediaEncryptionSRTP` a plain re-INVITE is refused with 488 and the call keeps its keys. With `MediaEncryptionNone` an encrypted call may be moved to plain RTP by re-INVITE; `MediaEncrypted()` turns false and `OnMediaChange` reports `Encrypted: false`.
+- `a=crypto` is read only on `RTP/SAVP` and `RTP/SAVPF` lines (RFC 4568). An `RTP/AVP` offer that carries `a=crypto` is answered as plain `RTP/AVP`, or refused with 488 when SRTP is required.
+- Only `AES_CM_128_HMAC_SHA1_80` with one SDES inline key is supported. A key with an MKI, several keys, or session parameters (such as `UNENCRYPTED_SRTCP`) is not usable; an SRTP offer with no usable key is refused with 488. A key lifetime is accepted but never enforced: keys are not renewed during a call.
+- Replay protection is on for received SRTP (64-packet window): a replayed packet is dropped. SRTCP is not used.
 
 ## Dependencies and licences
 
@@ -104,4 +112,6 @@ Everything below has been tested only over loopback, against a `sipgo` peer writ
 - SRTP interop with any other implementation.
 - REFER outcomes from real PBXs: NOTIFY bodies, 202 versus 200, transfers that never send a NOTIFY.
 - Attended transfer with `Replaces` against anything but the test peer, which only records the REFER.
-- Re-INVITE without SDP is answered with a fresh offer but is untested. Session timers, PRACK, early media and hold are not implemented.
+- Hold and resume, re-INVITE without SDP (answer in ACK), SRTP downgrade and refusal by re-INVITE, and the registrar's granted expiry were tested only against the test peer, never a real PBX or phone.
+- The no-ACK case was tested with SIP timers shortened for the test (T1 = 25 ms); with default timers the BYE comes about 32 s after the 200 OK.
+- Session timers, PRACK, early media, UPDATE and RTCP are not implemented.

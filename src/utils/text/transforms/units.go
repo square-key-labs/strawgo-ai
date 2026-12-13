@@ -66,6 +66,9 @@ func ExpandUnits(loc *Locale) Transform {
 		return rewrite(unitQuantityRe, text, func(s string, m []int) (string, int, bool) {
 			first, ok := number(s, m[4], m[5])
 			if !ok {
+				if tail, has := tailAt(s, m[5]); has {
+					return s[m[0]:m[4]+1] + first[2:] + " " + l.unitWords(first[2:], tail), tail.end, true
+				}
 				return "", 0, false
 			}
 			firstTail, hasTail := tailAt(s, m[5])

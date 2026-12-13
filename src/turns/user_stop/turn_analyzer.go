@@ -12,7 +12,6 @@ type TurnAnalyzerUserTurnStopStrategy struct {
 	mu         sync.Mutex
 	metrics    turn.TurnMetrics
 	hasMetrics bool
-	source     finalization
 }
 
 func NewTurnAnalyzerUserTurnStopStrategy(analyzer turn.TurnAnalyzer) *TurnAnalyzerUserTurnStopStrategy {
@@ -31,9 +30,7 @@ func (s *TurnAnalyzerUserTurnStopStrategy) ShouldStop(frame any) bool {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
-	if name == "TranscriptionFinalizedFrame" {
-		s.source.confirmed()
-	} else if !s.source.ends(frame) {
+	if moreRunsFollow(frame) {
 		return false
 	}
 

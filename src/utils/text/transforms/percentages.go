@@ -6,7 +6,7 @@ import (
 )
 
 var (
-	percentRe      = regexp.MustCompile(`([-−]?)(` + amountPattern + `|)(?:\.(\d+))?\s*%`)
+	percentRe      = regexp.MustCompile(`([-−]?)(` + amountPattern + `|)(?:\.(\d+))?[\s\p{Zs}]*%`)
 	percentRangeRe = regexp.MustCompile(`\d[\d,]*(?:\.\d+)?(?:\s*%)?(?:[-–]|\s[-–]\s)`)
 	percentAfterRe = regexp.MustCompile(`^\d[\d,]*(?:\.\d+)?\s*%`)
 )
@@ -29,11 +29,16 @@ func expandPercentages(l *Locale, readZeros bool) Transform {
 		})
 		return rewrite(percentRe, text, func(s string, m []int) (string, int, bool) {
 			whole, frac := group(s, m, 2), group(s, m, 3)
-			if whole == "" {
-				if !missingZero(s, m[4], frac) {
-					return "", 0, false
-				}
-				whole = "0"
+			lead := ""
+			switch {
+			case whole != "":
+				lead = l.sign(s, m[0], m[4])
+			case missingZero(s, m[4], frac):
+				lead, whole = l.sign(s, m[0], m[4]), "0"
+			case frac != "":
+				lead, whole, frac = s[m[0]:m[4]+1], frac, ""
+			default:
+				return "", 0, false
 			}
 			n, ok := parseWhole(whole)
 			if !ok {
@@ -42,7 +47,7 @@ func expandPercentages(l *Locale, readZeros bool) Transform {
 			if !readZeros {
 				frac = strings.TrimRight(frac, "0")
 			}
-			return l.sign(s, m[0], m[4]) + l.decimal(n, frac) + " " + l.Percent, m[1], true
+			return lead + l.decimal(n, frac) + " " + l.Percent, m[1], true
 		})
 	})
 }
