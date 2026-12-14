@@ -108,9 +108,11 @@ func (s *TurnAnalyzerUserTurnStopStrategy) TakeTurnMetrics() (turn.TurnMetrics, 
 
 func (s *TurnAnalyzerUserTurnStopStrategy) Reset() {
 	s.mu.Lock()
-	defer s.mu.Unlock()
 	s.discardLocked()
+	s.mu.Unlock()
 	if s.analyzer != nil {
+		s.run.Lock()
 		s.analyzer.Clear()
+		s.run.Unlock()
 	}
 }

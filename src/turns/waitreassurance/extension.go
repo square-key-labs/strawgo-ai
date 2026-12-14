@@ -108,6 +108,11 @@ func (e *Extension) FilterPushFrame(frame frames.Frame, direction frames.FrameDi
 	switch f := frame.(type) {
 	case *frames.LLMFullResponseStartFrame:
 		e.resetLocked()
+	case *frames.LLMFullResponseEndFrame:
+		if !e.decided && strings.TrimSpace(e.opening) != "" {
+			e.decided = true
+			return []frames.Frame{frames.NewLLMTextFrame(e.opening), frame}
+		}
 	case *frames.LLMTextFrame:
 		if direction == frames.Downstream && !f.SkipTTS {
 			return e.readLocked(f)

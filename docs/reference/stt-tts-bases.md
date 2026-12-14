@@ -354,7 +354,7 @@ Call `Start(ctx)` from your provider's `Connect`, and `Close(graceful)` from `Di
 | `OnOpen` | `func(w Writer) error` | none | Runs after each connect, before queued messages are sent; use it to send a setup message. An error counts as a failed attempt. |
 | `OnMessage` | `func(messageType int, data []byte)` | none | Each received message. |
 | `OnDisconnect` | `func(err error)` | none | A connection was lost unexpectedly. |
-| `OnError` | `func(err error, fatal bool)` | none | Connection failures; `fatal` once reconnecting after dropped connections gives up. Four refused connections in a row end the session with a non-fatal `*reconnect.GaveUpError` (category `configuration`, or the cause's own permanent category). |
+| `OnError` | `func(err error, fatal bool)` | none | Connection failures; `fatal` once reconnecting after dropped connections gives up. Four refused connections in a row, or one permanent refusal (401, 402, 403), end the session with a non-fatal `*reconnect.GaveUpError` (category `configuration`, or the cause's own permanent category). |
 | `CloseMessage` | `*Message` | none | Sent on graceful close; the session then waits for the server to close. |
 | `DrainOnClose` | `bool` | false | On graceful close without a `CloseMessage`, still wait for the server to close. |
 | `KeepaliveIdle` | `time.Duration` | 0 (off) | Send `Keepalive()` after this long with no writes. |
@@ -365,7 +365,7 @@ Call `Start(ctx)` from your provider's `Connect`, and `Close(graceful)` from `Di
 | `QueueSize` | `int` | 512 | Messages buffered while sending or disconnected. |
 | `Backoff` | `Backoff` | see below | Reconnection policy. |
 
-`Backoff` applies to dropped connections: `Initial` (default 250 ms), `Max` (default 10 s), `MaxAttempts` (default 10; negative means never give up). Each delay is a random value between half and all of `Initial` doubled per attempt, capped at `Max`. Failures reset after a connection stays up for 5 s. A refused connection does not use `Backoff`: it is retried at once, then twice more 4 s apart, waiting at least the `Retry-After` header (up to 30 s), and the session gives up after four failures in a row. The count resets after a successful connection.
+`Backoff` applies to dropped connections: `Initial` (default 250 ms), `Max` (default 10 s), `MaxAttempts` (default 10; negative means never give up). Each delay is a random value between half and all of `Initial` doubled per attempt, capped at `Max`. Failures reset after a connection stays up for 5 s. A refused connection does not use `Backoff`: it is retried at once, then twice more 4 s apart, waiting at least the `Retry-After` header (up to 30 s), and the session gives up after four failures in a row, or at once on a permanent refusal (401, 402, 403). The count resets after a successful connection.
 
 | Method | Description |
 | --- | --- |

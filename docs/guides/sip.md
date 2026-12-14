@@ -51,7 +51,7 @@ err = ep.Start(ctx)
 defer ep.Close()
 ```
 
-- `Endpoint.Dial(ctx, target, sip.DialOptions{Headers: ...})` places a call. `target` is a SIP URI, or a bare user that is sent to the registration domain.
+- `Endpoint.Dial(ctx, target, sip.DialOptions{Headers: ...})` places a call. `target` is a SIP URI, or a bare user that is sent to the registration domain. The INVITE's From is `sip:<Registration.Username>@<Registration.Domain>` when registered, else `sip:<User>@<ExternalHost or media IP>`; a `From` in `Headers` replaces it.
 - The handler returns when the call is over; the endpoint hangs up for you if it has not ended.
 - `Endpoint.Close` hangs up every call, then unregisters. A call closed after our 200 OK but before the caller's ACK gets its BYE once the ACK arrives or the INVITE transaction times out (64 x T1, 32 s by default), as RFC 3261 section 15 requires; `Close` waits for it.
 - Registration: the refresh interval comes from the `expires` parameter of our Contact in the registrar's 200, then its `Expires` header, then `Registration.Expiry`. The binding is refreshed at three quarters of that time. A failed refresh makes `Endpoint.Registered()` false and calls `Registration.OnChange(false, err)`; it is retried after at most 20 s, and success calls `OnChange(true, nil)`.

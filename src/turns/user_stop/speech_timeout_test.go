@@ -257,3 +257,13 @@ func TestSpeechTimeoutUnfinalizedTranscriptEndsSTTWaitAfterAFinalizedTurn(t *tes
 		t.Fatalf("expected an unfinalized final transcript to end the second turn without the STT wait")
 	}
 }
+
+func TestSpeechTimeoutWithoutVADWaitsForTheFinalizedSpeakerRun(t *testing.T) {
+	strategy := user_stop.NewSpeechTimeoutUserTurnStopStrategy(0)
+	if strategy.ShouldStop(speakerRun("first speaker", "0", false)) {
+		t.Fatalf("expected an unfinalized speaker run to leave the turn open")
+	}
+	if !strategy.ShouldStop(frames.NewTranscriptionFinalizedFrame()) {
+		t.Fatalf("expected the finalization to end the turn")
+	}
+}

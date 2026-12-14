@@ -292,3 +292,23 @@ func TestGeminiRunInferenceSkipsThoughts(t *testing.T) {
 		t.Fatalf("got %q, err %v", got, err)
 	}
 }
+
+func TestGeminiProviderModelDefaultsFollowConfiguredModel(t *testing.T) {
+	srv, _, bodies := newGeminiSSEServer(t, `{"candidates":[{"content":{"parts":[{"text":"ok"}]},"finishReason":"STOP"}]}`)
+	url := func(string) string { return srv.URL }
+
+	if _, err := streamAll(t, NewProvider(ProviderConfig{Model: "gemini-3.6-flash", URL: url}), llm.Snapshot{Messages: []llm.Message{llm.User("hi")}}, llm.Settings{}); err != nil {
+		t.Fatal(err)
+	}
+	if gen, _ := (<-bodies)["generationConfig"].(map[string]any); gen["thinkingConfig"] == nil {
+		t.Fatalf("no thinking default for the configured model: %v", gen)
+	}
+
+	snap := llm.Snapshot{Messages: []llm.Message{llm.User("hi"), llm.Assistant("prefill")}}
+	if _, err := streamAll(t, NewProvider(ProviderConfig{Model: "gemini-3-flash-preview", URL: url}), snap, llm.Settings{}); err != nil {
+		t.Fatal(err)
+	}
+	if contents, _ := (<-bodies)["contents"].([]any); len(contents) != 2 {
+		t.Fatalf("contents = %v", contents)
+	}
+}

@@ -149,6 +149,9 @@ func (s *TTSService) Disconnect(graceful bool) {
 	if session := s.session.Load(); session != nil {
 		session.Close(graceful)
 	}
+	s.mu.Lock()
+	clear(s.pending)
+	s.mu.Unlock()
 }
 
 type voice struct {
@@ -208,9 +211,11 @@ func (s *TTSService) send(v any) error {
 }
 
 func (s *TTSService) Speak(contextID, text string) error {
-	s.mu.Lock()
-	s.pending[contextID] += text
-	s.mu.Unlock()
+	if characterLanguage(s.Settings().Language) {
+		s.mu.Lock()
+		s.pending[contextID] += text
+		s.mu.Unlock()
+	}
 	return s.send(s.buildRequest(contextID, text, true))
 }
 
@@ -291,7 +296,7 @@ func characterLanguage(language string) bool {
 
 func attaches(token string) bool {
 	r, _ := utf8.DecodeRuneInString(token)
-	return unicode.In(r, unicode.Mn, unicode.Mc, unicode.Me) || unicode.IsPunct(r)
+	return unicode.In(r, unicode.Mn, unicode.Mc, unicode.Me) || unicode.IsPunct(r) && !unicode.In(r, unicode.Ps, unicode.Pi)
 }
 
 func mergeMarks(words []tts.Word) []tts.Word {

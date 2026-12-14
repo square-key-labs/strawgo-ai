@@ -9,7 +9,6 @@ import (
 	"fmt"
 	"io"
 	"net/http"
-	"reflect"
 	"strings"
 	"sync"
 	"time"
@@ -75,7 +74,6 @@ type STTService struct {
 	client   *http.Client
 
 	mu        sync.Mutex
-	applied   frames.STTSettings
 	languages []string
 }
 
@@ -147,10 +145,9 @@ func NewSTTService(config STTConfig) (*STTService, error) {
 	if config.DenoiserConfig != nil {
 		extra[STTExtraDenoiserConfig] = config.DenoiserConfig
 	}
-	s.applied = frames.STTSettings{Model: model, Extra: extra}
 	s.Base = stt.NewSegmented("GoogleSTT", s, stt.Options{
 		Provider:        "google",
-		Settings:        s.applied,
+		Settings:        frames.STTSettings{Model: model, Extra: extra},
 		SampleRate:      config.SampleRate,
 		BytesPerSample:  bytesPerSample,
 		TrailingSilence: trailingSilence,
@@ -181,16 +178,16 @@ func sttLanguageCodes(settings frames.STTSettings) []string {
 	return codes
 }
 
-func (s *STTService) ApplySettings(current frames.STTSettings) error {
+func (s *STTService) ApplySettingsDelta(delta frames.STTSettings) error {
+	_, codes := delta.Extra[STTExtraLanguageCodes]
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	switch {
-	case current.Language != s.applied.Language && current.Language != "":
-		s.languages = []string{current.Language}
-	case !reflect.DeepEqual(current.Extra[STTExtraLanguageCodes], s.applied.Extra[STTExtraLanguageCodes]):
+	case delta.Language != "":
+		s.languages = []string{delta.Language}
+	case codes:
 		s.languages = nil
 	}
-	s.applied = current
 	return nil
 }
 

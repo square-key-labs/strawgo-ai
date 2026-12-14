@@ -5,6 +5,7 @@ import (
 	"encoding/base64"
 	"encoding/json"
 	"fmt"
+	"maps"
 	"net/http"
 	"reflect"
 	"strings"
@@ -108,6 +109,8 @@ type RealtimeLLMService struct {
 	instructions    string
 	tools           llm.Tools
 	interrupt       bool
+	runtime         map[string]any
+	runtimeTurn     map[string]any
 	setupEventID    string
 	configured      bool
 	inputReady      bool
@@ -139,6 +142,8 @@ func NewRealtimeLLMService(config RealtimeConfig) *RealtimeLLMService {
 		instructions: config.SystemInstruction,
 		tools:        config.Tools,
 		interrupt:    !config.NoInterruptOnSpeech,
+		runtime:      make(map[string]any),
+		runtimeTurn:  make(map[string]any),
 		responses:    make(map[string]*prismResponse),
 		calls:        make(map[string]*prismCall),
 		pending:      make(map[string]*prismRequest),
@@ -199,6 +204,7 @@ func (s *RealtimeLLMService) onDisconnect(error) {
 	s.out.Interrupt()
 	s.mu.Lock()
 	s.configured, s.inputReady, s.historySent = false, false, false
+	s.contentAwaiting = false
 	s.current, s.latest = nil, ""
 	s.responses = make(map[string]*prismResponse)
 	s.pending = make(map[string]*prismRequest)
@@ -278,6 +284,7 @@ func (s *RealtimeLLMService) send(kind, id string, body map[string]any) {
 func (s *RealtimeLLMService) sessionSettings() map[string]any {
 	s.mu.Lock()
 	instructions, tools, interrupt := s.instructions, s.tools, s.interrupt
+	runtime, runtimeTurn := maps.Clone(s.runtime), maps.Clone(s.runtimeTurn)
 	s.mu.Unlock()
 	td := s.cfg.TurnDetection
 	turn := map[string]any{"interrupt_response": interrupt}
@@ -291,6 +298,7 @@ func (s *RealtimeLLMService) sessionSettings() map[string]any {
 		turn["end_of_turn_min_silence_ms"] = *td.EndOfTurnMinSilenceMs
 	}
 	interruptionRules(turn, td.InterruptMinWords, td.InterruptPhrases, td.AcknowledgmentPhrases)
+	maps.Copy(turn, runtimeTurn)
 	settings := map[string]any{
 		"modalities":         []string{"text", "audio"},
 		"input_audio_format": "pcm16",
@@ -309,6 +317,7 @@ func (s *RealtimeLLMService) sessionSettings() map[string]any {
 	if t := truncationSetting(s.cfg.Truncation, s.cfg.TruncationRetentionRatio); t != nil {
 		settings["truncation"] = t
 	}
+	maps.Copy(settings, runtime)
 	return settings
 }
 
@@ -359,27 +368,27 @@ func (s *RealtimeLLMService) toolSettings(tools llm.Tools) []map[string]any {
 func (s *RealtimeLLMService) updateSettings(delta llm.Settings) {
 	session := map[string]any{}
 	turn := map[string]any{}
+	s.mu.Lock()
 	if delta.SystemInstruction != "" {
-		s.mu.Lock()
 		s.instructions = delta.SystemInstruction
-		s.mu.Unlock()
 		session["instructions"] = delta.SystemInstruction
 	}
 	for key, value := range delta.Extra {
 		switch key {
 		case "voice", "speed", "truncation":
 			session[key] = value
+			s.runtime[key] = value
 		case "interrupt_on_speech":
 			if on, ok := value.(bool); ok {
-				s.mu.Lock()
 				s.interrupt = on
-				s.mu.Unlock()
 				turn["interrupt_response"] = on
 			}
 		case "interrupt_min_words", "interrupt_phrases", "acknowledgment_phrases":
 			turn[key] = value
+			s.runtimeTurn[key] = value
 		}
 	}
+	s.mu.Unlock()
 	if len(turn) > 0 {
 		session["turn_detection"] = turn
 	}
@@ -653,16 +662,18 @@ func (s *RealtimeLLMService) deliverResult(callID, output string, runLLM *bool) 
 		return
 	}
 	delete(s.calls, callID)
-	r := s.responses[c.respID]
-	if r != nil {
+	respID := c.respID
+	s.mu.Unlock()
+	s.request("conversation.item.create", map[string]any{"item": map[string]any{"type": "function_call_output", "call_id": callID, "output": output}})
+	s.mu.Lock()
+	if r := s.responses[respID]; r != nil {
 		r.results++
 		if run {
 			r.run = true
 		}
 	}
 	s.mu.Unlock()
-	s.request("conversation.item.create", map[string]any{"item": map[string]any{"type": "function_call_output", "call_id": callID, "output": output}})
-	s.maybeContinue(c.respID, callID)
+	s.maybeContinue(respID, callID)
 }
 
 func (s *RealtimeLLMService) maybeContinue(respID, callID string) {
@@ -918,8 +929,8 @@ func (s *RealtimeLLMService) handleResponseDone(ev prismEvent) {
 	if u := ev.Response.Usage; u != nil {
 		usage = &llm.Usage{PromptTokens: u.InputTokens, CompletionTokens: u.OutputTokens, TotalTokens: u.TotalTokens}
 	}
-	s.out.End(usage)
 	s.mu.Lock()
+	live := s.live(ev.Response.ID)
 	if s.current != nil && s.current.resp == ev.Response.ID {
 		s.current.closed = true
 	}
@@ -940,6 +951,9 @@ func (s *RealtimeLLMService) handleResponseDone(ev prismEvent) {
 		}
 	}
 	s.mu.Unlock()
+	if live {
+		s.out.End(usage)
+	}
 	if ev.Response.Status == "failed" {
 		reason := ""
 		if d := ev.Response.StatusDetails; d != nil {

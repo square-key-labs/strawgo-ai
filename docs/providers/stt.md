@@ -273,9 +273,11 @@ Interim results are always requested. Runtime changes reconnect the websocket wi
 | `SmartFormat`, `FillerWords` | `bool` | false | |
 | `Keyterms`, `Tags` | `[]string` | none | Sent as repeated `keyterm` and `tag`. |
 | `RedactUsage`, `MIPOptOut` | `*bool` | nil | |
+| `Diarize` | `bool` | false | Sends `diarize_model` and splits each transcript into speaker runs. |
+| `DiarizeModel` | `string` | `latest` | The diarization model `Diarize` turns on. |
 | `Extra` | `map[string]any` | none | Any other pre-recorded query parameter; a slice is sent as a repeated parameter. Also updatable at runtime through `STTSettings.Extra`. |
 
-Settings are read for every request, so an update applies from the next segment. An HTTP error is reported with Deepgram's `err_code`, `err_msg` and `request_id`, and categorised by status (401 authentication, 429 rate limit, and so on). Diarized speaker runs are not supported, since `TranscriptionFrame` has no speaker field.
+Settings are read for every request, so an update applies from the next segment. An HTTP error is reported with Deepgram's `err_code`, `err_msg` and `request_id`, and categorised by status (401 authentication, 429 rate limit, and so on). With `Diarize`, a final transcript is pushed as one `TranscriptionFrame` per speaker run, each with its `Speaker` set.
 
 ## Deepgram Flux
 

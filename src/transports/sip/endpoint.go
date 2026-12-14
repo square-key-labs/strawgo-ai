@@ -249,7 +249,7 @@ func (e *Endpoint) Start(ctx context.Context) error {
 	if e.cfg.ExternalHost != "" {
 		advertise = e.cfg.ExternalHost
 	}
-	ua, err := sipgo.NewUA(sipgo.WithUserAgent(e.cfg.User), sipgo.WithUserAgenTLSConfig(tlsConf))
+	ua, err := sipgo.NewUA(sipgo.WithUserAgent(e.cfg.User), sipgo.WithUserAgentHostname(advertise), sipgo.WithUserAgenTLSConfig(tlsConf))
 	if err != nil {
 		e.closeListeners()
 		return err
@@ -562,14 +562,18 @@ func (e *Endpoint) onBye(req *sip.Request, tx sip.ServerTransaction) {
 		noCall(req, tx)
 		return
 	}
-	c.setReason(RemoteHangup)
 	c.mu.Lock()
 	reply := byeReply{ServerTransaction: tx, headers: c.hangupHeaders}
 	c.mu.Unlock()
+	var err error
 	if c.server != nil {
-		_ = c.server.ReadBye(req, reply)
+		err = c.server.ReadBye(req, reply)
 	} else {
-		_ = c.client.ReadBye(req, reply)
+		err = c.client.ReadBye(req, reply)
+	}
+	if errors.Is(err, sipgo.ErrDialogInvalidCseq) {
+		_ = tx.Respond(sip.NewResponseFromRequest(req, sip.StatusInternalServerError, "Server Internal Error", nil))
+		return
 	}
 	c.end(RemoteHangup)
 }
@@ -695,6 +699,11 @@ func (e *Endpoint) Dial(ctx context.Context, target string, opts DialOptions) (*
 			return nil, err
 		}
 		req.AppendHeader(route)
+		if req.From() == nil {
+			from := &sip.FromHeader{Address: sip.Uri{Scheme: "sip", User: r.Username, Host: r.Domain}, Params: sip.NewParams()}
+			from.Params.Add("tag", sip.GenerateTagN(16))
+			req.AppendHeader(from)
+		}
 		answer.Username, answer.Password = r.Username, r.Password
 	}
 	req.AppendHeader(sip.NewHeader("Content-Type", "application/sdp"))
@@ -704,6 +713,7 @@ func (e *Endpoint) Dial(ctx context.Context, target string, opts DialOptions) (*
 		c.attachClient(dc)
 		err = dc.WaitAnswer(ctx, answer)
 	}
+	tracked := err == nil && e.track(c)
 	if err == nil {
 		err = dc.Ack(ctx)
 	}
@@ -715,7 +725,7 @@ func (e *Endpoint) Dial(ctx context.Context, target string, opts DialOptions) (*
 		return nil, err
 	}
 	c.setAnswered()
-	if !e.track(c) {
+	if !tracked {
 		_ = c.hangup(LocalHangup)
 		return nil, ErrEndpointState
 	}

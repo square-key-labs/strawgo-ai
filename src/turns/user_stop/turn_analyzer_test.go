@@ -4,6 +4,7 @@ import (
 	"errors"
 	"sync"
 	"testing"
+	"time"
 
 	"github.com/square-key-labs/strawgo-ai/src/audio/turn"
 	"github.com/square-key-labs/strawgo-ai/src/frames"
@@ -129,5 +130,40 @@ func TestTurnAnalyzerStopStrategyAnalyzesUnfinalizedFinalsAfterAFinalizedTurn(t 
 	strategy.Reset()
 	if !strategy.ShouldStop(frames.NewTranscriptionFrame("yes", true)) {
 		t.Fatalf("expected an unfinalized final transcript to be analyzed")
+	}
+}
+
+type orderedAnalyzer struct {
+	mockTurnAnalyzer
+	entered chan struct{}
+	release chan struct{}
+	events  []string
+}
+
+func (a *orderedAnalyzer) AnalyzeEndOfTurn() (turn.EndOfTurnState, *turn.TurnMetrics, error) {
+	close(a.entered)
+	<-a.release
+	a.events = append(a.events, "analyzed")
+	return turn.TurnComplete, nil, nil
+}
+
+func (a *orderedAnalyzer) Clear() { a.events = append(a.events, "cleared") }
+
+func TestTurnAnalyzerStopStrategyResetWaitsForTheRunningAnalysis(t *testing.T) {
+	a := &orderedAnalyzer{entered: make(chan struct{}), release: make(chan struct{})}
+	strategy := user_stop.NewTurnAnalyzerUserTurnStopStrategy(a)
+	strategy.SetWake(func() {})
+	strategy.ShouldStop(frames.NewTranscriptionFrame("hello", true))
+	<-a.entered
+	reset := make(chan struct{})
+	go func() {
+		strategy.Reset()
+		close(reset)
+	}()
+	time.Sleep(20 * time.Millisecond)
+	close(a.release)
+	<-reset
+	if want := []string{"analyzed", "cleared"}; len(a.events) != 2 || a.events[0] != want[0] || a.events[1] != want[1] {
+		t.Fatalf("events = %q, want %q", a.events, want)
 	}
 }

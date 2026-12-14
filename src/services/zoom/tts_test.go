@@ -10,6 +10,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"time"
 
 	"github.com/square-key-labs/strawgo-ai/src/frames"
 	"github.com/square-key-labs/strawgo-ai/src/services/tts"
@@ -102,5 +103,34 @@ func TestZoomTTSErrorNamesReasonAndCategory(t *testing.T) {
 	var status interface{ HTTPStatusCode() int }
 	if !errors.As(err, &status) || frames.ClassifyError(err) != frames.ErrorCategoryAuthentication {
 		t.Fatalf("category = %v", frames.ClassifyError(err))
+	}
+}
+
+func TestZoomTTSCloseEndsTheResponse(t *testing.T) {
+	for name, text := range map[string]string{"one piece": "short text", "two pieces": strings.Repeat("word ", 1000)} {
+		t.Run(name, func(t *testing.T) {
+			ended := make(chan struct{})
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				defer close(ended)
+				_, _ = w.Write(make([]byte, 320))
+				w.(http.Flusher).Flush()
+				<-r.Context().Done()
+			}))
+			defer srv.Close()
+			s := NewHTTPTTSService(TTSConfig{APIKey: "k", URL: srv.URL, HTTPClient: srv.Client()})
+			body, err := s.Synthesize(context.Background(), tts.Request{Text: text, Settings: s.Settings(), SampleRate: NativeSampleRate})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if _, err := body.Read(make([]byte, 320)); err != nil {
+				t.Fatal(err)
+			}
+			_ = body.Close()
+			select {
+			case <-ended:
+			case <-time.After(2 * time.Second):
+				t.Fatal("closing the reader left the HTTP response open")
+			}
+		})
 	}
 }

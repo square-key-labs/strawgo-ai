@@ -236,18 +236,17 @@ func (e *APIError) Error() string {
 }
 
 func (p *Provider) Stream(ctx context.Context, snapshot llm.Snapshot, settings llm.Settings, emit func(llm.Event)) error {
-	model := settings.Model
-	if model == "" {
-		model = p.cfg.Model
+	if settings.Model == "" {
+		settings.Model = p.cfg.Model
 	}
-	if model == "" {
+	if settings.Model == "" {
 		return errors.New("gemini: model is required")
 	}
 	payload, err := json.Marshal(p.BuildRequest(snapshot, settings))
 	if err != nil {
 		return err
 	}
-	target := p.cfg.URL(model)
+	target := p.cfg.URL(settings.Model)
 	resp, err := httpretry.Do(ctx, p.cfg.HTTPClient, p.cfg.Retry, func(ctx context.Context) (*http.Request, error) {
 		req, err := http.NewRequestWithContext(ctx, http.MethodPost, target, bytes.NewReader(payload))
 		if err != nil {

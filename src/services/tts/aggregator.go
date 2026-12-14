@@ -53,7 +53,7 @@ func (a *sentenceAggregator) add(text string, emit func(string)) {
 	for i < len(a.buf) {
 		r, size := utf8.DecodeRune(a.buf[i:])
 		end := i + size
-		if sentenceEnders[r] && end == len(a.buf) && !a.endsAtBufferEnd(start, r) {
+		if sentenceEnders[r] && end == len(a.buf) && r < utf8.RuneSelf {
 			break
 		}
 		if sentenceEnders[r] && a.awaitsNextWord(end, r) {
@@ -99,13 +99,6 @@ func (a *sentenceAggregator) isBoundary(start, end int, r rune) bool {
 		return !unicode.IsLower(word)
 	}
 	return true
-}
-
-func (a *sentenceAggregator) endsAtBufferEnd(start int, r rune) bool {
-	if r >= utf8.RuneSelf {
-		return true
-	}
-	return (r == '!' || r == '?') && !bytes.ContainsAny(a.buf[start:], "\"“„«‹‘([{*_")
 }
 
 func (a *sentenceAggregator) awaitsNextWord(end int, r rune) bool {

@@ -40,6 +40,11 @@ func (p *InputProcessor) HandleFrame(ctx context.Context, frame frames.Frame, di
 			p.rate.Store(int64(rate))
 			p.started.Store(true)
 			close(p.call.startedCh)
+			select {
+			case <-p.call.done:
+				go p.call.disconnected()
+			default:
+			}
 		})
 		return err
 	case *frames.EndFrame, *frames.CancelFrame:

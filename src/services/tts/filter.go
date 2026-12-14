@@ -56,8 +56,10 @@ func (MarkdownFilter) Filter(text string) string {
 	text = mdItalic.ReplaceAllString(text, "$1")
 	text = mdEmph.Replace(text)
 	return mdHeld.ReplaceAllStringFunc(text, func(m string) string {
-		i, _ := strconv.Atoi(m[len(mdHoldOpen) : len(m)-len(mdHoldClose)])
-		return held[i]
+		if i, err := strconv.Atoi(m[len(mdHoldOpen) : len(m)-len(mdHoldClose)]); err == nil && i < len(held) {
+			return held[i]
+		}
+		return m
 	})
 }
 

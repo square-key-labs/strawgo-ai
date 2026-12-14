@@ -119,3 +119,25 @@ func TestDeepgramLLMSendsTextPartsAsPlainText(t *testing.T) {
 		t.Fatalf("messages = %v", msgs)
 	}
 }
+
+func TestDeepgramLLMProviderSendsConfiguredReasoningEffort(t *testing.T) {
+	srv, reqs := thinkServer(t, "data: {\"choices\":[{\"delta\":{\"content\":\"hi\"}}]}\n\n", "data: [DONE]\n\n")
+	cfg := LLMConfig{ReasoningEffort: "none"}
+	cfg.BaseURL = srv.URL
+	p := NewLLMProvider(cfg)
+	snap := llm.Snapshot{Messages: []llm.Message{llm.User("hi")}}
+	for _, tc := range []struct {
+		extra map[string]any
+		want  string
+	}{
+		{nil, "none"},
+		{map[string]any{"reasoning_effort": "high"}, "high"},
+	} {
+		if err := p.Stream(context.Background(), snap, llm.Settings{Model: DefaultLLMModel, Extra: tc.extra}, func(llm.Event) {}); err != nil {
+			t.Fatal(err)
+		}
+		if got := (<-reqs).body["reasoning_effort"]; got != tc.want {
+			t.Fatalf("reasoning_effort = %v, want %v", got, tc.want)
+		}
+	}
+}

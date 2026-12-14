@@ -217,6 +217,11 @@ func (s *TTSService) Speak(contextID, text string) error {
 		}
 	}
 	if err := s.send(msg); err != nil {
+		if first {
+			s.mu.Lock()
+			delete(s.opened, contextID)
+			s.mu.Unlock()
+		}
 		return err
 	}
 	if s.sentences {
@@ -293,6 +298,12 @@ func (s *TTSService) onMessage(sink tts.Sink, kind int, data []byte) {
 		sink.Done(evt.ContextID)
 	case "error":
 		sink.Error(fmt.Errorf("plivo error %v: %s (API ID %s)", evt.Code, evt.Message, evt.APIID), false)
+		if evt.ContextID != "" {
+			s.mu.Lock()
+			delete(s.opened, evt.ContextID)
+			s.mu.Unlock()
+			sink.Done(evt.ContextID)
+		}
 	}
 }
 

@@ -34,6 +34,15 @@ func TestGoogleSTTLanguageUpdateReplacesConfiguredLanguages(t *testing.T) {
 	if got := languages(); len(got) != 2 || got[0] != "fr-FR" {
 		t.Fatalf("after model update = %v", got)
 	}
+	s.SetLanguage("es-ES")
+	_ = s.UpdateSettings(frames.STTSettings{Extra: map[string]any{STTExtraLanguageCodes: []string{"fr-FR", "de-DE"}}})
+	if got := languages(); len(got) != 2 || got[0] != "fr-FR" {
+		t.Fatalf("after switching back to the earlier language list = %v", got)
+	}
+	s.SetLanguage("es-ES")
+	if got := languages(); len(got) != 1 || got[0] != "es-ES" {
+		t.Fatalf("after switching back to the earlier language = %v", got)
+	}
 }
 
 func TestGoogleSTTEncoding(t *testing.T) {

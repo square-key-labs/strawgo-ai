@@ -712,3 +712,121 @@ func TestRimeRealtimeRefusedContinuationReportsTheCall(t *testing.T) {
 	}
 	noFrame[*frames.ErrorFrame](t, h.up, 150*time.Millisecond, "refused continuation")
 }
+
+func TestRimeRealtimeLateDoneOfCancelledResponseLeavesNextOneOpen(t *testing.T) {
+	h := newPrismHarness(t, RealtimeConfig{APIKey: "k"})
+	h.server.send(map[string]any{"type": "response.created", "response": map[string]any{"id": "resp_1"}})
+	h.server.send(audioDelta("resp_1", "item_1", 960))
+	waitFrame[*frames.TTSAudioFrame](t, h.down, nil)
+	h.frame(t, frames.NewInterruptionFrame(), frames.Downstream)
+	h.server.next("response.cancel")
+	h.server.send(map[string]any{"type": "response.created", "response": map[string]any{"id": "resp_2"}})
+	h.server.send(audioDelta("resp_2", "item_2", 960))
+	waitFrame[*frames.TTSAudioFrame](t, h.down, nil)
+	drain(h.down)
+	h.server.send(map[string]any{"type": "response.done", "response": map[string]any{"id": "resp_1", "status": "cancelled"}})
+	noFrame[*frames.LLMFullResponseEndFrame](t, h.down, 200*time.Millisecond, "late done of cancelled resp_1 ended resp_2")
+	h.server.send(map[string]any{"type": "response.done", "response": map[string]any{"id": "resp_2", "status": "completed"}})
+	waitFrame[*frames.LLMFullResponseEndFrame](t, h.down, nil)
+}
+
+func TestRimeRealtimeAllToolOutputsSentBeforeContinuation(t *testing.T) {
+	h := newPrismHarness(t, RealtimeConfig{APIKey: "k"})
+	h.frame(t, frames.NewLLMContextFrame(llm.NewContext(llm.User("hi"))), frames.Downstream)
+	var gate chan struct{}
+	var gateMu sync.Mutex
+	wait := func(ctx context.Context, p llm.FunctionCallParams) (llm.FunctionResult, error) {
+		gateMu.Lock()
+		g := gate
+		gateMu.Unlock()
+		<-g
+		return llm.FunctionResult{Value: p.ToolCallID}, nil
+	}
+	h.svc.RegisterFunction("a", wait)
+	h.svc.RegisterFunction("b", wait)
+	drainMsgs(h.server)
+	for i := 0; i < 100; i++ {
+		resp := "resp_" + strings.Repeat("x", i+1)
+		gateMu.Lock()
+		gate = make(chan struct{})
+		g := gate
+		gateMu.Unlock()
+		h.server.send(map[string]any{"type": "response.created", "response": map[string]any{"id": resp}})
+		h.server.send(map[string]any{"type": "response.function_call_arguments.done", "response_id": resp, "call_id": resp + "_a", "name": "a", "arguments": `{}`})
+		h.server.send(map[string]any{"type": "response.function_call_arguments.done", "response_id": resp, "call_id": resp + "_b", "name": "b", "arguments": `{}`})
+		h.server.send(map[string]any{"type": "response.done", "response": map[string]any{"id": resp, "status": "completed"}})
+		deadline := time.Now().Add(2 * time.Second)
+		for {
+			h.svc.mu.Lock()
+			r := h.svc.responses[resp]
+			ready := r != nil && r.done && len(r.calls) == 2
+			h.svc.mu.Unlock()
+			if ready {
+				break
+			}
+			if time.Now().After(deadline) {
+				t.Fatalf("round %d: tool calls never registered", i)
+			}
+			time.Sleep(time.Millisecond)
+		}
+		close(g)
+		outputs := 0
+		for done := false; !done; {
+			m := <-h.server.msgs
+			switch m["type"] {
+			case "conversation.item.create":
+				if m["item"].(map[string]any)["type"] == "function_call_output" {
+					outputs++
+				}
+			case "response.create":
+				if outputs != 2 {
+					t.Fatalf("round %d: response.create after %d of 2 tool outputs", i, outputs)
+				}
+				done = true
+			}
+		}
+	}
+}
+
+func TestRimeRealtimeReconnectDropsAppendedContentAwaitingReply(t *testing.T) {
+	h := newPrismHarness(t, RealtimeConfig{APIKey: "k"})
+	c := llm.NewContext(llm.User("hello"))
+	h.frame(t, frames.NewLLMContextFrame(c), frames.Downstream)
+	h.server.next("conversation.item.create")
+	h.server.send(map[string]any{"type": "prism.typed_input.ready"})
+	h.server.next("response.create")
+	h.server.send(map[string]any{"type": "response.created", "response": map[string]any{"id": "resp_1"}})
+	h.server.send(map[string]any{"type": "response.done", "response": map[string]any{"id": "resp_1", "status": "completed"}})
+	note := llm.User("note")
+	h.frame(t, frames.NewLLMMessagesAppendFrame([]llm.Message{note}, false), frames.Downstream)
+	h.server.next("conversation.item.create")
+	c.Add(note)
+	h.reconnect(t)
+	h.server.send(map[string]any{"type": "prism.typed_input.ready"})
+	h.frame(t, frames.NewLLMContextFrame(c), frames.Upstream)
+	h.server.none("response.create", 250*time.Millisecond)
+}
+
+func TestRimeRealtimeRuntimeSettingsSurviveReconnect(t *testing.T) {
+	h := newPrismHarness(t, RealtimeConfig{APIKey: "k", Voice: "old", Speed: 1})
+	h.frame(t, frames.NewLLMUpdateSettingsFrame(llm.Settings{Extra: map[string]any{
+		"voice":               "new",
+		"speed":               1.25,
+		"interrupt_min_words": 3,
+	}}), frames.Downstream)
+	h.server.next("session.update")
+	h.server.mu.Lock()
+	_ = h.server.conn.Close()
+	h.server.mu.Unlock()
+	select {
+	case <-h.server.open:
+	case <-time.After(3 * time.Second):
+		t.Fatal("no reconnect")
+	}
+	h.server.send(map[string]any{"type": "session.created", "event_id": "e1", "session": map[string]any{"id": "sess_2"}})
+	s := h.server.next("session.update")["session"].(map[string]any)
+	td := s["turn_detection"].(map[string]any)
+	if s["voice"] != "new" || s["speed"] != 1.25 || td["interrupt_min_words"] != float64(3) {
+		t.Fatalf("setup after reconnect = %v", s)
+	}
+}

@@ -1255,3 +1255,328 @@ func TestPacerBufferKeepsOrderAcrossCompaction(t *testing.T) {
 		t.Fatalf("got %v\nwant %v", got, want)
 	}
 }
+
+func TestCloseDuringFailedAnswerReturns(t *testing.T) {
+	gotCall := make(chan *Call, 1)
+	ep, _ := startBot(t, Config{
+		ManualAnswer: true,
+		Handler: func(ctx context.Context, c *Call) error {
+			gotCall <- c
+			<-c.Done()
+			return nil
+		},
+	})
+	p := newUDPPeer(t)
+	for attempt := 0; attempt < 200; attempt++ {
+		go func() { _, _ = p.dial(t, "sip:bot@"+ep.Addr(), false, []codec{{name: "G722", pt: 9}}) }()
+		var c *Call
+		select {
+		case c = <-gotCall:
+		case <-time.After(2 * time.Second):
+			t.Fatalf("attempt %d: no inbound call", attempt)
+		}
+		answered := make(chan error, 1)
+		closed := make(chan struct{})
+		go func() { answered <- c.Answer() }()
+		go func() { _ = c.Close(); close(closed) }()
+		if err := <-answered; err == nil {
+			t.Fatalf("attempt %d: answer with no shared codec succeeded", attempt)
+		}
+		select {
+		case <-closed:
+		case <-time.After(time.Second):
+			t.Fatalf("attempt %d: Close hung after a failed answer", attempt)
+		}
+	}
+}
+
+func TestRemoteHangupBeforePipelineStartEndsTask(t *testing.T) {
+	gotCall := make(chan *Call, 1)
+	startPipe := make(chan struct{})
+	pipeDone := make(chan error, 1)
+	ep, _ := startBot(t, Config{
+		Handler: func(ctx context.Context, c *Call) error {
+			gotCall <- c
+			<-startPipe
+			err := pipeline.NewPipelineTask(pipeline.NewPipeline([]processors.FrameProcessor{c.Input(), c.Output()})).Run(ctx)
+			pipeDone <- err
+			return err
+		},
+	})
+	p := newUDPPeer(t)
+	pc := dialBot(t, p, ep, localCodecs)
+	c := <-gotCall
+	pc.bye()
+	select {
+	case <-c.Done():
+	case <-time.After(2 * time.Second):
+		t.Fatal("call did not end after remote BYE")
+	}
+	close(startPipe)
+	select {
+	case <-pipeDone:
+	case <-time.After(2 * time.Second):
+		t.Fatal("pipeline task did not end when the call ended before StartFrame")
+	}
+}
+
+func TestTransferFrameAfterEndCompletes(t *testing.T) {
+	ep, calls := startBot(t, Config{})
+	p := newUDPPeer(t)
+	dialBot(t, p, ep, localCodecs)
+	b := nextCall(t, calls)
+	if err := b.task.QueueFrame(frames.NewEndFrame()); err != nil {
+		t.Fatal(err)
+	}
+	b.waitDone(t)
+	out := b.call.Output()
+	<-out.senderDone
+	for i := 0; i < 30; i++ {
+		done := make(chan error, 1)
+		f := frames.NewTransferCallFrame("sip:agent@127.0.0.1")
+		f.OnComplete = func(err error) { done <- err }
+		out.enqueue(context.Background(), outItem{kind: itemFrame, frame: f})
+		select {
+		case err := <-done:
+			if err == nil {
+				t.Fatalf("iteration %d: transfer after end succeeded", i)
+			}
+		case <-time.After(time.Second):
+			t.Fatalf("iteration %d: transfer frame never completed", i)
+		}
+	}
+}
+
+func TestInterruptKeepsLiveTurnAudio(t *testing.T) {
+	ep, calls := startBot(t, Config{})
+	p := newUDPPeer(t)
+	dialBot(t, p, ep, localCodecs)
+	b := nextCall(t, calls)
+	pc := newPacer(b.call.Output())
+	live := sine(chunkSamples*4, 440, 8000, wireRate, 0)
+	pc.accept(outItem{kind: itemAudio, pcm: live, ctx: context.Background()})
+	pc.onInterrupt()
+	if len(pc.buf) != len(live) {
+		t.Fatalf("buffer after interruption = %d bytes, want %d", len(pc.buf), len(live))
+	}
+	dead, cancel := context.WithCancel(context.Background())
+	pc.accept(outItem{kind: itemAudio, pcm: live, ctx: dead})
+	cancel()
+	pc.onInterrupt()
+	if len(pc.buf) != 0 {
+		t.Fatalf("interrupted audio kept: %d bytes", len(pc.buf))
+	}
+}
+
+func TestOfferAfterSRTPDowngradeIsPlain(t *testing.T) {
+	ep, calls := startBot(t, Config{})
+	p := newUDPPeer(t)
+	pc, err := p.dial(t, "sip:bot@"+ep.Addr(), true, localCodecs)
+	if err != nil {
+		t.Fatal(err)
+	}
+	b := nextCall(t, calls)
+	plain := sip.NewRequest(sip.INVITE, pc.target())
+	plain.AppendHeader(sip.NewHeader("Content-Type", "application/sdp"))
+	plain.SetBody(buildSDP(net.IPv4(127, 0, 0, 1), pc.port(), 2, 2, localCodecs, nil))
+	if res := pc.do(plain); res == nil || res.StatusCode != 200 || b.call.MediaEncrypted() {
+		t.Fatalf("downgrade re-INVITE: %v encrypted=%v", res, b.call.MediaEncrypted())
+	}
+	res := pc.do(sip.NewRequest(sip.INVITE, pc.target()))
+	if res == nil || res.StatusCode != 200 {
+		t.Fatalf("bodyless re-INVITE: %v", res)
+	}
+	offered, err := parseSDP(res.Body())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if offered.secure || offered.crypto != nil {
+		t.Fatalf("offer on a plain call = %s crypto=%v, want RTP/AVP without crypto", offered.proto, offered.crypto != nil)
+	}
+}
+
+func TestSAVPAnswerWithoutUsableCryptoEndsCall(t *testing.T) {
+	ep, calls := startBot(t, Config{})
+	p := newUDPPeer(t)
+	pc, err := p.dial(t, "sip:bot@"+ep.Addr(), true, localCodecs)
+	if err != nil {
+		t.Fatal(err)
+	}
+	b := nextCall(t, calls)
+	re := sip.NewRequest(sip.INVITE, pc.target())
+	if res := pc.do(re); res == nil || res.StatusCode != 200 {
+		t.Fatalf("bodyless re-INVITE: %v", res)
+	}
+	answer := "v=0\r\no=- 1 3 IN IP4 127.0.0.1\r\ns=peer\r\nc=IN IP4 127.0.0.1\r\nt=0 0\r\n" +
+		"m=audio 5000 RTP/SAVP 0\r\na=rtpmap:0 PCMU/8000\r\n" +
+		"a=crypto:1 AES_256_CM_HMAC_SHA1_80 inline:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA\r\na=sendrecv\r\n"
+	ack := sip.NewRequest(sip.ACK, pc.target())
+	ack.AppendHeader(sip.NewHeader("Content-Type", "application/sdp"))
+	ack.AppendHeader(&sip.CSeqHeader{SeqNo: re.CSeq().SeqNo, MethodName: sip.ACK})
+	ack.SetBody([]byte(answer))
+	if err := pc.dc.WriteRequest(ack); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case <-b.call.Done():
+	case <-time.After(2 * time.Second):
+		t.Fatalf("call kept after an unusable RTP/SAVP answer (encrypted=%v)", b.call.MediaEncrypted())
+	}
+}
+
+func TestOutboundFromUsesRegistrationDomain(t *testing.T) {
+	cert, caFile := selfSignedCA(t)
+	reg := newRegistrar(t, "udp", cert)
+	ep, err := NewEndpoint(Config{
+		Transport:    "udp",
+		Host:         "127.0.0.1",
+		ExternalHost: "203.0.113.10",
+		User:         "local-ua",
+		Logger:       quietLog,
+		Registration: &Registration{Registrar: reg.addr, Domain: "example.test", Username: "bot", Password: "s3cret", Expiry: time.Minute},
+		TLS:          TLSConfig{CAFile: caFile},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := ep.Start(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	defer ep.Close()
+	reg.expect(sip.REGISTER)
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	out, err := ep.Dial(ctx, "alice", DialOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer out.Hangup()
+	from := reg.expect(sip.INVITE).From().Address
+	if from.User != "bot" || !strings.EqualFold(from.Host, "example.test") {
+		t.Fatalf("From = %s, want sip:bot@example.test", from.String())
+	}
+}
+
+func TestTransferNotifyThenByeReportsTransferred(t *testing.T) {
+	ep, calls := startBot(t, Config{})
+	p := newUDPPeer(t)
+	p.set(func(o *peerOpts) { o.referNotify, o.referBye = 200, true })
+	for i := 0; i < 5; i++ {
+		dialBot(t, p, ep, localCodecs)
+		b := nextCall(t, calls)
+		if err := b.call.Transfer(context.Background(), "sip:agent@127.0.0.1", nil); err != nil {
+			t.Fatalf("attempt %d: transfer: %v", i, err)
+		}
+		b.waitDone(t)
+		if got := b.call.CloseReason(); got != TransferredReason {
+			t.Fatalf("attempt %d: CloseReason = %q, want %q", i, got, TransferredReason)
+		}
+	}
+}
+
+func TestStaleByeRejectedAndCallKept(t *testing.T) {
+	ep, calls := startBot(t, Config{})
+	p := newUDPPeer(t)
+	pc := dialBot(t, p, ep, localCodecs)
+	b := nextCall(t, calls)
+	inv := pc.dc.InviteRequest
+	bye := sip.NewRequest(sip.BYE, pc.target())
+	bye.AppendHeader(sip.HeaderClone(inv.From()))
+	bye.AppendHeader(sip.HeaderClone(pc.dc.InviteResponse.To()))
+	bye.AppendHeader(sip.HeaderClone(inv.CallID()))
+	bye.AppendHeader(&sip.CSeqHeader{SeqNo: inv.CSeq().SeqNo - 1, MethodName: sip.BYE})
+	mf := sip.MaxForwardsHeader(70)
+	bye.AppendHeader(&mf)
+	bye.SetTransport("UDP")
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+	res, err := p.dua.Client.Do(ctx, bye)
+	if err != nil || res == nil || res.StatusCode != sip.StatusInternalServerError {
+		t.Fatalf("stale BYE answered %v (err %v), want 500", res, err)
+	}
+	select {
+	case <-b.call.Done():
+		t.Fatal("stale BYE ended the call")
+	default:
+	}
+}
+
+func TestStaleAckKeepsPendingAnswer(t *testing.T) {
+	ep, calls := startBot(t, Config{})
+	p := newUDPPeer(t)
+	pc := dialBot(t, p, ep, localCodecs)
+	b := nextCall(t, calls)
+	re := sip.NewRequest(sip.INVITE, pc.target())
+	if res := pc.do(re); res == nil || res.StatusCode != 200 {
+		t.Fatalf("bodyless re-INVITE: %v", res)
+	}
+	inv := pc.dc.InviteRequest
+	stale := sip.NewRequest(sip.ACK, pc.target())
+	stale.AppendHeader(sip.HeaderClone(inv.From()))
+	stale.AppendHeader(sip.HeaderClone(pc.dc.InviteResponse.To()))
+	stale.AppendHeader(sip.HeaderClone(inv.CallID()))
+	stale.AppendHeader(&sip.CSeqHeader{SeqNo: inv.CSeq().SeqNo, MethodName: sip.ACK})
+	mf := sip.MaxForwardsHeader(70)
+	stale.AppendHeader(&mf)
+	stale.SetTransport("UDP")
+	if err := p.dua.Client.WriteRequest(stale); err != nil {
+		t.Fatal(err)
+	}
+	ack := sip.NewRequest(sip.ACK, pc.target())
+	ack.AppendHeader(sip.NewHeader("Content-Type", "application/sdp"))
+	ack.AppendHeader(&sip.CSeqHeader{SeqNo: re.CSeq().SeqNo, MethodName: sip.ACK})
+	ack.SetBody(buildSDP(net.IPv4(127, 0, 0, 1), pc.port(), 2, 2, []codec{{codecPCMA, 8}}, nil))
+	if err := pc.dc.WriteRequest(ack); err != nil {
+		t.Fatal(err)
+	}
+	deadline := time.Now().Add(2 * time.Second)
+	for b.call.MediaState().Codec != codecPCMA {
+		if time.Now().After(deadline) {
+			t.Fatalf("answer in the re-INVITE ACK dropped after a stale ACK; codec %q", b.call.MediaState().Codec)
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+}
+
+func TestSRTPReupgradeUsesFreshKey(t *testing.T) {
+	ep, calls := startBot(t, Config{})
+	p := newUDPPeer(t)
+	pc, err := p.dial(t, "sip:bot@"+ep.Addr(), true, localCodecs)
+	if err != nil {
+		t.Fatal(err)
+	}
+	b := nextCall(t, calls)
+	first, err := parseSDP(pc.dc.InviteResponse.Body())
+	if err != nil || first.crypto == nil {
+		t.Fatalf("initial answer crypto: %v %v", first.crypto, err)
+	}
+	reinvite := func(crypto *sdpCrypto, version uint64) sdpDesc {
+		req := sip.NewRequest(sip.INVITE, pc.target())
+		req.AppendHeader(sip.NewHeader("Content-Type", "application/sdp"))
+		req.SetBody(buildSDP(net.IPv4(127, 0, 0, 1), pc.port(), 2, version, localCodecs, crypto))
+		res := pc.do(req)
+		if res == nil || res.StatusCode != 200 {
+			t.Fatalf("re-INVITE: %v", res)
+		}
+		d, err := parseSDP(res.Body())
+		if err != nil {
+			t.Fatal(err)
+		}
+		return d
+	}
+	reinvite(nil, 2)
+	if b.call.MediaEncrypted() {
+		t.Fatal("call still encrypted after downgrade")
+	}
+	key, err := newCrypto(1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	again := reinvite(key, 3)
+	if again.crypto == nil || !b.call.MediaEncrypted() {
+		t.Fatal("re-upgrade did not restore SRTP")
+	}
+	if bytes.Equal(again.crypto.key, first.crypto.key) {
+		t.Fatal("re-upgrade reused the earlier SRTP key")
+	}
+}

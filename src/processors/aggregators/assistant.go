@@ -7,6 +7,7 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/square-key-labs/strawgo-ai/src/frames"
@@ -68,6 +69,8 @@ type LLMAssistantAggregator struct {
 	closing          bool
 	closeOwed        bool
 	resumeBlocked    bool
+	interrupts       atomic.Uint64
+	interruptsBegun  uint64
 
 	queued       map[string]*queuedContext
 	turnContexts []string
@@ -121,6 +124,7 @@ func (a *LLMAssistantAggregator) HandleFrame(ctx context.Context, frame frames.F
 			return a.handleDeliveryWake(f.gen)
 		}
 		if f.kind == selfTurnInterrupted {
+			a.beginInterruption(f.gen)
 			return a.closeInterruptedTurn()
 		}
 		if f.kind == selfSummary && a.summarizer != nil {
@@ -134,23 +138,8 @@ func (a *LLMAssistantAggregator) HandleFrame(ctx context.Context, frame frames.F
 		}
 		return nil
 	case *frames.InterruptionFrame:
-		owed := a.takeInterruptDelivery()
-		if a.turnActive {
-			a.closeOwed = a.closeOwed || owed
-			a.closing = true
-			a.resumeBlocked = a.resumeBlocked || a.pushOwed || a.pushOnBotStopped
-			a.resetForInterruption()
-			if err := a.PushFrame(frame, direction); err != nil {
-				return err
-			}
-			return a.QueueFrame(newSelfFrame(selfTurnInterrupted, 0, nil), frames.Downstream)
-		}
-		a.commit(true)
-		a.resetResponse()
-		if err := a.PushFrame(frame, direction); err != nil {
-			return err
-		}
-		return a.deliverAfterInterruption(owed)
+		a.beginInterruption(a.interrupts.Load())
+		return a.PushFrame(frame, direction)
 	case *frames.EndFrame:
 		a.commit(false)
 		a.cancelSummary()
@@ -314,7 +303,30 @@ func (a *LLMAssistantAggregator) QueueFrame(frame frames.Frame, direction frames
 	if f, ok := frame.(*frames.TTSTextFrame); ok && direction == frames.Downstream && f.AppendToContext {
 		f.SetSurvivesInterruption(true)
 	}
+	if _, ok := frame.(*frames.InterruptionFrame); ok {
+		gen := a.interrupts.Add(1)
+		if err := a.BaseProcessor.QueueFrame(frame, direction); err != nil {
+			return err
+		}
+		return a.BaseProcessor.QueueFrame(newSelfFrame(selfTurnInterrupted, gen, nil), frames.Downstream)
+	}
 	return a.BaseProcessor.QueueFrame(frame, direction)
+}
+
+func (a *LLMAssistantAggregator) beginInterruption(gen uint64) {
+	if gen <= a.interruptsBegun {
+		return
+	}
+	a.interruptsBegun = gen
+	a.closeOwed = a.takeInterruptDelivery() || a.closeOwed
+	if a.turnActive {
+		a.closing = true
+		a.resumeBlocked = a.resumeBlocked || a.pushOwed || a.pushOnBotStopped
+		a.resetForInterruption()
+		return
+	}
+	a.commit(true)
+	a.resetResponse()
 }
 
 func (a *LLMAssistantAggregator) closeInterruptedTurn() error {

@@ -289,3 +289,53 @@ func TestPlivoLanguage(t *testing.T) {
 		}
 	}
 }
+
+type doneSink struct {
+	mu   sync.Mutex
+	done []string
+	errs int
+}
+
+func (s *doneSink) Audio(string, []byte)     {}
+func (s *doneSink) Words(string, []tts.Word) {}
+func (s *doneSink) Done(id string) {
+	s.mu.Lock()
+	s.done = append(s.done, id)
+	s.mu.Unlock()
+}
+func (s *doneSink) Error(error, bool) {
+	s.mu.Lock()
+	s.errs++
+	s.mu.Unlock()
+}
+
+func TestPlivoTTSFailedFirstSpeakStillOpensTheContext(t *testing.T) {
+	fake := &fakePlivo{hold: true}
+	s := NewTTSService(TTSConfig{AuthID: "MA1", AuthToken: "tok", URL: fake.serve(t)})
+	if err := s.Speak("c1", "first"); err == nil {
+		t.Fatal("speak before connect succeeded")
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	if err := s.Connect(ctx, &doneSink{}); err != nil {
+		t.Fatal(err)
+	}
+	defer s.Disconnect(false)
+	if err := s.Speak("c1", "second"); err != nil {
+		t.Fatal(err)
+	}
+	waitFor(t, "text sent", func() bool { return len(fake.received()) == 1 })
+	if msg := fake.received()[0]; msg["voice_id"] != DefaultVoice || msg["text"] != "second" {
+		t.Fatalf("first message sent for the context = %v", msg)
+	}
+}
+
+func TestPlivoTTSContextErrorEndsTheContext(t *testing.T) {
+	s := NewTTSService(TTSConfig{AuthID: "MA1", AuthToken: "tok"})
+	s.opened["c1"] = true
+	sink := &doneSink{}
+	s.onMessage(sink, websocket.TextMessage, []byte(`{"type":"error","context_id":"c1","code":400,"message":"bad text","api_id":"a1"}`))
+	if sink.errs != 1 || len(sink.done) != 1 || sink.done[0] != "c1" || s.opened["c1"] {
+		t.Fatalf("errors=%d done=%v opened=%v", sink.errs, sink.done, s.opened["c1"])
+	}
+}

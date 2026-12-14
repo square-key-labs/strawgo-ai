@@ -150,11 +150,14 @@ func (e *Extension) Attach(host llmservice.Host) {
 }
 
 func (e *Extension) ProcessFrame(frame frames.Frame, _ frames.FrameDirection) {
-	if _, ok := frame.(*frames.InterruptionFrame); ok {
+	switch frame.(type) {
+	case *frames.InterruptionFrame:
 		e.mu.Lock()
 		defer e.mu.Unlock()
 		e.cancelTimerLocked()
 		e.resetLocked()
+	case *frames.EndFrame, *frames.CancelFrame, *frames.UserStartedSpeakingFrame:
+		e.Stop()
 	}
 }
 

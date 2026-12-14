@@ -144,3 +144,88 @@ func TestExtensionOnTheService(t *testing.T) {
 		})
 	}
 }
+
+func reprompts(s *sink) int {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	n := 0
+	for _, f := range s.frames {
+		if _, ok := f.(*frames.LLMMessagesAppendFrame); ok {
+			n++
+		}
+	}
+	return n
+}
+
+func TestIncompleteTimerCancelledWhenTheTurnMovesOn(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		frame frames.Frame
+	}{
+		{"user speaks", frames.NewUserStartedSpeakingFrame()},
+		{"end", frames.NewEndFrame()},
+		{"cancel", frames.NewCancelFrame()},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			cfg := DefaultConfig()
+			cfg.IncompleteShortTimeout = 40 * time.Millisecond
+			ext := New(cfg)
+			svc := llmservice.New(&reply{text: IncompleteShortMarker})
+			if err := svc.AddExtension(ext); err != nil {
+				t.Fatal(err)
+			}
+			down, up := &sink{}, &sink{}
+			svc.Link(down)
+			svc.SetPrev(up)
+			if err := svc.Start(context.Background()); err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(func() { _ = svc.Stop() })
+			_ = svc.QueueFrame(frames.NewStartFrame(), frames.Downstream)
+			_ = svc.QueueFrame(frames.NewLLMContextFrame(llm.NewContext(llm.User("uh"))), frames.Downstream)
+			down.waitFor(t, isEnd)
+			_ = svc.QueueFrame(tc.frame, frames.Downstream)
+			down.waitFor(t, func(f frames.Frame) bool { return f == tc.frame })
+			time.Sleep(100 * time.Millisecond)
+			if n := reprompts(up); n != 0 {
+				t.Fatalf("re-prompted %d times after %s", n, tc.name)
+			}
+		})
+	}
+}
+
+func TestIncompleteTimerDoesNotFireIntoTheNextServiceAfterStop(t *testing.T) {
+	cfg := DefaultConfig()
+	cfg.IncompleteShortTimeout = 40 * time.Millisecond
+	ext := New(cfg)
+	first := llmservice.New(&reply{text: IncompleteShortMarker})
+	if err := first.AddExtension(ext); err != nil {
+		t.Fatal(err)
+	}
+	down := &sink{}
+	first.Link(down)
+	first.SetPrev(&sink{})
+	if err := first.Start(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	_ = first.QueueFrame(frames.NewStartFrame(), frames.Downstream)
+	_ = first.QueueFrame(frames.NewLLMContextFrame(llm.NewContext(llm.User("uh"))), frames.Downstream)
+	down.waitFor(t, isEnd)
+	_ = first.Stop()
+
+	second := llmservice.New(&reply{text: CompleteMarker + " hi"})
+	if err := second.AddExtension(ext); err != nil {
+		t.Fatal(err)
+	}
+	up := &sink{}
+	second.Link(&sink{})
+	second.SetPrev(up)
+	if err := second.Start(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = second.Stop() })
+	time.Sleep(100 * time.Millisecond)
+	if n := reprompts(up); n != 0 {
+		t.Fatalf("the first call's timer re-prompted the second call %d times", n)
+	}
+}

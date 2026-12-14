@@ -131,12 +131,22 @@ func (s *HTTPTTSService) Synthesize(ctx context.Context, req tts.Request) (io.Re
 	if len(pieces) == 0 {
 		return io.NopCloser(bytes.NewReader(nil)), nil
 	}
-	pr, pw := io.Pipe()
+	if len(pieces) == 1 {
+		body, err := s.request(ctx, pieces[0], req.Settings)
+		if err != nil {
+			return nil, err
+		}
+		return tts.NewReadCloser(tts.ResampleReader(body, NativeSampleRate, req.SampleRate), body), nil
+	}
+	ctx, cancel := context.WithCancel(ctx)
 	first, err := s.request(ctx, pieces[0], req.Settings)
 	if err != nil {
+		cancel()
 		return nil, err
 	}
+	pr, pw := io.Pipe()
 	go func() {
+		defer cancel()
 		body := first
 		for i := 0; ; i++ {
 			_, err := io.Copy(pw, body)
@@ -151,7 +161,17 @@ func (s *HTTPTTSService) Synthesize(ctx context.Context, req tts.Request) (io.Re
 			}
 		}
 	}()
-	return tts.NewReadCloser(tts.ResampleReader(pr, NativeSampleRate, req.SampleRate), pr), nil
+	return tts.NewReadCloser(tts.ResampleReader(pr, NativeSampleRate, req.SampleRate), cancelCloser{pr, cancel}), nil
+}
+
+type cancelCloser struct {
+	io.Closer
+	cancel context.CancelFunc
+}
+
+func (c cancelCloser) Close() error {
+	c.cancel()
+	return c.Closer.Close()
 }
 
 func (s *HTTPTTSService) request(ctx context.Context, text string, settings frames.TTSSettings) (io.ReadCloser, error) {

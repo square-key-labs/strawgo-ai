@@ -1153,6 +1153,7 @@ func TestMarkdownFilterUpstreamCases(t *testing.T) {
 	cases := map[string]string{
 		"# Title #":                        "Title",
 		"###### Title ######":              "Title",
+		"a-b \ue0010\ue002":                "a-b \ue0010\ue002",
 		"## Subtitle ###":                  "Subtitle",
 		"## Title ##\n\nBody":              "Title\n\nBody",
 		"## Title ##  \r\nBody":            "Title\r\nBody",
@@ -1256,7 +1257,7 @@ func TestSentenceAggregationKeepsInWordMarks(t *testing.T) {
 	}
 }
 
-func TestUnambiguousEnderSpeaksBeforeNextToken(t *testing.T) {
+func TestEnderAtBufferEndWaitsForNextToken(t *testing.T) {
 	p := newFakeTTS()
 	r := newRig(t, NewStreaming("tts", p, Options{}), nil)
 	r.send(frames.NewLLMFullResponseStartFrame())
@@ -1264,15 +1265,38 @@ func TestUnambiguousEnderSpeaksBeforeNextToken(t *testing.T) {
 		r.send(frames.NewLLMTextFrame(d))
 	}
 	r.dataBarrier(t)
-	if calls := p.speakCalls(); len(calls) != 1 || calls[0].text != "Sure, I can help!" {
-		t.Fatalf("speaks = %+v", calls)
+	if calls := p.speakCalls(); len(calls) != 0 {
+		t.Fatalf("ender at buffer end spoke before the next token: %+v", calls)
 	}
 	for _, d := range []string{" Is it", " 3", "."} {
 		r.send(frames.NewLLMTextFrame(d))
 	}
 	r.dataBarrier(t)
-	if calls := p.speakCalls(); len(calls) != 1 {
-		t.Fatalf("period at buffer end spoke early: %+v", calls)
+	if calls := p.speakCalls(); len(calls) != 1 || calls[0].text != "Sure, I can help!" {
+		t.Fatalf("speaks = %+v", calls)
+	}
+}
+
+func TestChunkedSentencesMatchUnchunked(t *testing.T) {
+	for _, chunks := range [][]string{
+		{"Visit https://example.com/search?", "q=1."},
+		{"What?", "!"},
+		{"Help!", "!"},
+		{"'Hello!", "' she said."},
+		{"你好？", "！"},
+	} {
+		want := SplitSentences(strings.Join(chunks, ""))
+		var a sentenceAggregator
+		var got []string
+		for _, c := range chunks {
+			a.add(c, func(s string) { got = append(got, s) })
+		}
+		if rest := a.flush(); rest != "" {
+			got = append(got, rest)
+		}
+		if strings.Join(got, "|") != strings.Join(want, "|") {
+			t.Fatalf("chunked %q = %q, want %q", chunks, got, want)
+		}
 	}
 }
 

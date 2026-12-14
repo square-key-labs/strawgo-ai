@@ -91,6 +91,8 @@ type Call struct {
 	transferring    bool
 	referOutcome    chan int
 	awaitingAnswer  bool
+	answerCSeq      uint32
+	answerOK        bool
 	mediaState      MediaState
 
 	codecs atomic.Pointer[codecSet]
@@ -101,6 +103,7 @@ type Call struct {
 	mediaCh       chan struct{}
 	done          chan struct{}
 	endOnce       sync.Once
+	disconnOnce   sync.Once
 }
 
 func newCall(e *Endpoint, dir Direction, server *sipgo.DialogServerSession, client *sipgo.DialogClientSession) (*Call, error) {
@@ -232,19 +235,22 @@ func (c *Call) Answer() error {
 	body, err := c.media.answer(c.offer)
 	if err != nil {
 		c.mu.Lock()
-		c.state = stateRinging
+		c.state = stateEnded
 		c.mu.Unlock()
-		_ = c.Reject(488, "Not Acceptable Here", nil)
+		_ = c.server.Respond(488, "Not Acceptable Here", nil)
+		close(c.answerDone)
+		c.end("rejected 488")
 		return err
 	}
 	err = c.server.RespondSDP(body)
-	close(c.answerDone)
 	c.mu.Lock()
+	c.answerOK = err == nil || c.server.LoadState() >= sip.DialogStateEstablished
 	ended := c.state == stateEnded
-	if !ended {
+	if !ended && c.answerOK {
 		c.state = stateAnswered
 	}
 	c.mu.Unlock()
+	close(c.answerDone)
 	if ended {
 		return serializers.ErrCallEnded
 	}
@@ -334,7 +340,11 @@ func (c *Call) hangup(reason string) error {
 	c.mu.Unlock()
 	if state == stateAnswering {
 		<-c.answerDone
-		state = stateAnswered
+		c.mu.Lock()
+		if c.answerOK {
+			state = stateAnswered
+		}
+		c.mu.Unlock()
 	}
 	var err error
 	if state == stateAnswered {
@@ -456,6 +466,7 @@ func (c *Call) onReInvite(req *sip.Request, tx sip.ServerTransaction) {
 		c.remoteTarget = ct.Address.Clone()
 	}
 	c.awaitingAnswer = offered
+	c.answerCSeq = req.CSeq().SeqNo
 	c.mu.Unlock()
 	res := sip.NewSDPResponseFromRequest(req, body)
 	res.AppendHeader(c.ep.currentContact())
@@ -470,8 +481,10 @@ func (c *Call) onAck(req *sip.Request, tx sip.ServerTransaction) {
 		_ = c.server.ReadAck(req, tx)
 	}
 	c.mu.Lock()
-	pending := c.awaitingAnswer
-	c.awaitingAnswer = false
+	pending := c.awaitingAnswer && req.CSeq().SeqNo == c.answerCSeq
+	if pending {
+		c.awaitingAnswer = false
+	}
 	c.mu.Unlock()
 	if !pending || len(req.Body()) == 0 {
 		return
@@ -656,6 +669,10 @@ func (c *Call) lifecycle() {
 }
 
 func (c *Call) disconnected() {
+	c.disconnOnce.Do(c.notifyDisconnected)
+}
+
+func (c *Call) notifyDisconnected() {
 	if c.input.ending.Load() {
 		return
 	}
@@ -695,6 +712,9 @@ func (c *Call) onNotify(req *sip.Request) {
 	}
 	c.mu.Lock()
 	ch := c.referOutcome
+	if ch != nil && code < 300 && c.reason == "" {
+		c.reason = TransferredReason
+	}
 	c.mu.Unlock()
 	if ch != nil {
 		select {
@@ -773,18 +793,27 @@ func (c *Call) referAndWait(ctx context.Context, referTo string, hdrs []sip.Head
 	defer timer.Stop()
 	select {
 	case code := <-outcome:
-		if code >= 300 {
-			return fmt.Errorf("sip: transfer target answered %d", code)
-		}
-		_ = c.hangup(TransferredReason)
-		return nil
+		return c.transferResult(code)
 	case <-c.done:
+		select {
+		case code := <-outcome:
+			return c.transferResult(code)
+		default:
+		}
 		return fmt.Errorf("%w: the call ended before the transfer reported back", serializers.ErrTransferOutcomeUnknown)
 	case <-timer.C:
 		return fmt.Errorf("%w: no final NOTIFY within %v", serializers.ErrTransferOutcomeUnknown, c.params.TransferTimeout)
 	case <-ctx.Done():
 		return fmt.Errorf("%w: %w", serializers.ErrTransferOutcomeUnknown, ctx.Err())
 	}
+}
+
+func (c *Call) transferResult(code int) error {
+	if code >= 300 {
+		return fmt.Errorf("sip: transfer target answered %d", code)
+	}
+	_ = c.hangup(TransferredReason)
+	return nil
 }
 
 func (c *Call) AttendedTransfer(ctx context.Context, target string, headers map[string]string) error {

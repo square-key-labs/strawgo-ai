@@ -8,11 +8,13 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/gorilla/websocket"
 	"github.com/square-key-labs/strawgo-ai/src/frames"
+	"github.com/square-key-labs/strawgo-ai/src/services/reconnect"
 	"github.com/square-key-labs/strawgo-ai/src/services/stt"
 )
 
@@ -375,5 +377,111 @@ func TestSonioxResumeResendsAllAudioHeldDuringOutage(t *testing.T) {
 	}
 	if dropped := s.session.Load().Dropped(); got != n || dropped != 0 {
 		t.Fatalf("resumed stream received %d of %d audio frames sent during a 14 s outage (700 x 20 ms); session dropped %d", got, n, dropped)
+	}
+}
+
+func TestSonioxRefusedResumeRetryDoesNotDropTheFreshStream(t *testing.T) {
+	var opens, freshClosed atomic.Int32
+	first := make(chan *websocket.Conn, 1)
+	var base string
+	upgrader := websocket.Upgrader{}
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		conn, err := upgrader.Upgrade(w, r, nil)
+		if err != nil {
+			return
+		}
+		defer conn.Close()
+		if _, _, err := conn.ReadMessage(); err != nil {
+			return
+		}
+		if r.URL.Path == "/resume" {
+			_ = conn.WriteMessage(websocket.TextMessage, []byte(`{"error_type":"reconnect_failed","error_message":"expired"}`))
+			return
+		}
+		n := opens.Add(1)
+		_ = conn.WriteMessage(websocket.TextMessage, []byte(`{"type":"reconnect","reconnect_url":"`+base+`/resume","reconnect_token":"t1"}`))
+		if n == 1 {
+			first <- conn
+		}
+		for {
+			if _, _, err := conn.ReadMessage(); err != nil {
+				if n == 2 {
+					freshClosed.Add(1)
+				}
+				return
+			}
+		}
+	}))
+	t.Cleanup(server.Close)
+	base = "ws" + strings.TrimPrefix(server.URL, "http")
+
+	s, _ := startSoniox(t, STTConfig{URL: base, EnableReconnect: true}, func(s *STTService) { s.resume.retryDelay = 450 * time.Millisecond })
+	conn := <-first
+	eventually(t, "reconnect token", func() bool {
+		s.resume.mu.Lock()
+		defer s.resume.mu.Unlock()
+		return s.resume.token == "t1"
+	})
+	_ = conn.Close()
+	eventually(t, "fresh stream", func() bool { return opens.Load() == 2 })
+	time.Sleep(600 * time.Millisecond)
+	if freshClosed.Load() != 0 || opens.Load() != 2 {
+		t.Fatalf("fresh stream dropped by the refused resume's retry: opens=%d freshClosed=%d", opens.Load(), freshClosed.Load())
+	}
+}
+
+func TestSonioxKeepaliveIsSentAfterQueuedAudio(t *testing.T) {
+	got := make(chan []byte, 4)
+	upgrader := websocket.Upgrader{}
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		conn, err := upgrader.Upgrade(w, r, nil)
+		if err != nil {
+			return
+		}
+		defer conn.Close()
+		for {
+			_, data, err := conn.ReadMessage()
+			if err != nil {
+				return
+			}
+			got <- data
+		}
+	}))
+	t.Cleanup(server.Close)
+
+	r := newStreamReconnect()
+	r.offline = false
+	r.token = "t1"
+	sess := reconnect.New(reconnect.Config{
+		Endpoint: func() (string, http.Header) { return "ws" + strings.TrimPrefix(server.URL, "http"), nil },
+	})
+	r.send(sess, reconnect.Message{Type: websocket.BinaryMessage, Data: []byte("audio")})
+	r.keepalive(sess, reconnect.Message{Type: websocket.TextMessage, Data: keepaliveMessage})
+	sess.Start(context.Background())
+	t.Cleanup(func() { sess.Close(false) })
+
+	for i, want := range []string{"audio", string(keepaliveMessage)} {
+		select {
+		case data := <-got:
+			if string(data) != want {
+				t.Fatalf("message %d on the wire = %q, want %q", i+1, data, want)
+			}
+		case <-time.After(2 * time.Second):
+			t.Fatalf("timed out waiting for message %d", i+1)
+		}
+	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if len(r.unacked) != 2 || string(r.unacked[0].msg.Data) != "audio" || r.unacked[1].n != 2 {
+		t.Fatalf("tracked = %+v, want audio as request 1 and the keepalive as request 2", r.unacked)
+	}
+}
+
+func TestSonioxKeepaliveSkippedWhileOffline(t *testing.T) {
+	r := newStreamReconnect()
+	sess := reconnect.New(reconnect.Config{})
+	r.keepalive(sess, reconnect.Message{Type: websocket.TextMessage, Data: keepaliveMessage})
+	if len(r.unacked) != 0 || r.sent != 0 {
+		t.Fatalf("keepalive tracked while offline: %+v", r.unacked)
 	}
 }

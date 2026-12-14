@@ -51,6 +51,7 @@ type streamReconnect struct {
 	resuming       bool
 	resumeAt       time.Time
 	attempt        bool
+	retry          *time.Timer
 }
 
 func newStreamReconnect() *streamReconnect {
@@ -108,6 +109,7 @@ func (r *streamReconnect) endpoint() (string, bool, bool) {
 func (r *streamReconnect) open(session *reconnect.Session, w reconnect.Writer, config []byte, fresh func()) error {
 	r.mu.Lock()
 	defer r.mu.Unlock()
+	r.stopRetryLocked()
 	if r.attempt {
 		r.resuming = true
 		r.resumeAt = time.Now()
@@ -163,16 +165,15 @@ func (r *streamReconnect) send(session *reconnect.Session, msg reconnect.Message
 	}
 }
 
-func (r *streamReconnect) keepalive(msg reconnect.Message) bool {
+func (r *streamReconnect) keepalive(session *reconnect.Session, msg reconnect.Message) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	if r.resuming {
-		return false
+	if r.offline || r.resuming {
+		return
 	}
-	if !r.disabled {
+	if session.Send(msg.Type, msg.Data) && !r.disabled {
 		r.trackLocked(msg)
 	}
-	return true
 }
 
 func (r *streamReconnect) trackLocked(msg reconnect.Message) {
@@ -207,7 +208,15 @@ func (r *streamReconnect) goOfflineLocked(session *reconnect.Session) {
 	r.offline = true
 	r.resuming = false
 	r.pings = nil
+	r.stopRetryLocked()
 	session.Clear()
+}
+
+func (r *streamReconnect) stopRetryLocked() {
+	if r.retry != nil {
+		r.retry.Stop()
+		r.retry = nil
+	}
 }
 
 func (r *streamReconnect) consume(session *reconnect.Session, data []byte) bool {
@@ -223,7 +232,15 @@ func (r *streamReconnect) consume(session *reconnect.Session, data []byte) bool 
 			if msg.ErrorType == "reconnect_failed" {
 				r.disableLocked()
 			}
-			time.AfterFunc(r.retryDelay, session.Reconnect)
+			r.stopRetryLocked()
+			r.retry = time.AfterFunc(r.retryDelay, func() {
+				r.mu.Lock()
+				retry := r.offline && !r.resuming
+				r.mu.Unlock()
+				if retry {
+					session.Reconnect()
+				}
+			})
 			return true
 		}
 		r.token = msg.ReconnectToken

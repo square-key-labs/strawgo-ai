@@ -270,7 +270,10 @@ func (s *STTService) Connect(ctx context.Context, sink stt.Sink) error {
 		Keepalive: func() (reconnect.Message, bool) {
 			msg := reconnect.Message{Type: websocket.TextMessage, Data: keepaliveMessage}
 			if s.resume != nil {
-				return msg, s.resume.keepalive(msg)
+				if session := s.session.Load(); session != nil {
+					s.resume.keepalive(session, msg)
+				}
+				return msg, false
 			}
 			return msg, true
 		},
@@ -351,13 +354,16 @@ func (s *STTService) SendAudio(audio []byte) {
 	s.send(reconnect.Message{Type: websocket.BinaryMessage, Data: audio}, true)
 }
 
-func (s *STTService) Finalize() {
+func (s *STTService) Finalize() bool {
 	if !s.vadForceEnd {
-		return
+		return false
 	}
-	if session := s.session.Load(); session != nil && (session.Connected() || s.resume != nil) {
-		s.send(reconnect.Message{Type: websocket.TextMessage, Data: finalizeMessage}, false)
+	session := s.session.Load()
+	if session == nil || (!session.Connected() && s.resume == nil) {
+		return false
 	}
+	s.send(reconnect.Message{Type: websocket.TextMessage, Data: finalizeMessage}, false)
+	return true
 }
 
 func (s *STTService) Disconnect(graceful bool) {

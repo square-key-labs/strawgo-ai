@@ -213,6 +213,16 @@ func TestSilentReplyIsDropped(t *testing.T) {
 	}
 }
 
+func TestReplyThatOnlyStartsLikeTheMarkIsSpoken(t *testing.T) {
+	b := startBot(t, New(Config{SilentMark: "[silent]"}))
+	if got := spoken(b.reply(t, "[", "s")); got != "[s" {
+		t.Fatalf("said %q, want %q", got, "[s")
+	}
+	if next := b.reply(t, "Hello."); spoken(next) != "Hello." {
+		t.Fatalf("next reply said %q", spoken(next))
+	}
+}
+
 func TestSilentReplyAfterTurnCompletionMarker(t *testing.T) {
 	b := startBot(t, New(Config{}), completion.New(completion.DefaultConfig()))
 	fs := b.reply(t, "✓ ", "∅")

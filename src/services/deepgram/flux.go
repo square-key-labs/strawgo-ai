@@ -344,21 +344,23 @@ func (s *FluxSTTService) SendAudio(audio []byte) {
 }
 
 func (s *FluxSTTService) ForceEndTurn() {
+	s.forceEndTurn()
+}
+
+func (s *FluxSTTService) forceEndTurn() bool {
 	s.mu.Lock()
 	speaking := s.userSpeaking
 	s.mu.Unlock()
 	session := s.session.Load()
 	if !speaking || session == nil || !session.Connected() {
-		return
+		return false
 	}
 	s.RequestFinalize()
-	session.Send(websocket.TextMessage, forceEndTurnMessage)
+	return session.Send(websocket.TextMessage, forceEndTurnMessage)
 }
 
-func (s *FluxSTTService) Finalize() {
-	if s.vadForce {
-		s.ForceEndTurn()
-	}
+func (s *FluxSTTService) Finalize() bool {
+	return s.vadForce && s.forceEndTurn()
 }
 
 func (s *FluxSTTService) Disconnect(graceful bool) {

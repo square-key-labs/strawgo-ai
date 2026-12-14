@@ -351,6 +351,76 @@ func TestUserAggregator_TurnAnalyzerVerdictDroppedWhenUserResumes(t *testing.T) 
 	down.waitFor(t, "LLMContextFrame", time.Second)
 }
 
+type ctxBlockingAnalyzer struct {
+	metricsAnalyzer
+	started   chan struct{}
+	cancelled chan struct{}
+}
+
+func (a ctxBlockingAnalyzer) AnalyzeEndOfTurnContext(ctx context.Context) (turn.EndOfTurnState, *turn.TurnMetrics, error) {
+	close(a.started)
+	<-ctx.Done()
+	close(a.cancelled)
+	return turn.TurnIncomplete, nil, ctx.Err()
+}
+
+func TestUserAggregator_StopCancelsInFlightTurnAnalysis(t *testing.T) {
+	for _, viaEndFrame := range []bool{false, true} {
+		a := ctxBlockingAnalyzer{started: make(chan struct{}), cancelled: make(chan struct{})}
+		u, _, _ := startUserAggregator(t, llm.NewContext(), UserAggregatorParams{Strategies: turns.UserTurnStrategies{
+			StopStrategies: []user_stop.UserTurnStopStrategy{user_stop.NewTurnAnalyzerUserTurnStopStrategy(a)},
+		}}, true)
+		_ = u.QueueFrame(frames.NewUserStartedSpeakingFrame(), frames.Downstream)
+		_ = u.QueueFrame(frames.NewTranscriptionFrame("hello", true), frames.Downstream)
+		<-a.started
+		if viaEndFrame {
+			_ = u.QueueFrame(frames.NewEndFrame(), frames.Downstream)
+		} else {
+			_ = u.Stop()
+		}
+		select {
+		case <-a.cancelled:
+		case <-time.After(time.Second):
+			t.Fatalf("analysis still running after stop (end frame %v)", viaEndFrame)
+		}
+	}
+}
+
+func TestUserAggregator_RealtimeUpstreamAppendGoesDownstreamToTheService(t *testing.T) {
+	c := llm.NewContext()
+	pair := NewContextAggregatorPair(c, ContextAggregatorPairParams{})
+	u, a := pair.User(), pair.Assistant()
+	down, up := &captureProc{}, &captureProc{}
+	u.Link(down)
+	u.SetPrev(up)
+	if err := u.Start(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = u.Stop() })
+	_ = u.QueueFrame(frames.NewStartFrame(), frames.Downstream)
+	_ = u.QueueFrame(frames.NewLLMServiceMetadataFrame("realtime", true), frames.Upstream)
+	up.waitFor(t, "LLMServiceMetadataFrame", time.Second)
+
+	app := frames.NewLLMMessagesAppendFrame([]llm.Message{llm.System("prompt user")}, true)
+	_ = u.QueueFrame(app, frames.Upstream)
+	down.waitFor(t, "LLMMessagesAppendFrame", time.Second)
+	if n := countNamed(up.get(), "LLMMessagesAppendFrame"); n != 0 {
+		t.Fatalf("append went upstream %d times", n)
+	}
+
+	asstDown := &captureProc{}
+	a.Link(asstDown)
+	a.SetPrev(&captureProc{})
+	if err := a.Start(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = a.Stop() })
+	sendAsst(t, a, asstDown, app)
+	if _, leaked := a.applied.Load(app); leaked || c.Len() != 1 {
+		t.Fatalf("assistant left the append marked (%v) or context has %d messages", leaked, c.Len())
+	}
+}
+
 func sendPause(u *LLMUserAggregator, text string) {
 	_ = u.QueueFrame(frames.NewUserStartedSpeakingFrame(), frames.Downstream)
 	_ = u.QueueFrame(frames.NewVADUserStartedSpeakingFrame(0.2), frames.Downstream)

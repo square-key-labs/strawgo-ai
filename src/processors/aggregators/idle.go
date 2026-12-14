@@ -5,6 +5,7 @@ import (
 	"time"
 
 	"github.com/square-key-labs/strawgo-ai/src/frames"
+	"github.com/square-key-labs/strawgo-ai/src/llm"
 )
 
 const markerKindSilent = "silent"
@@ -27,6 +28,7 @@ type UserIdleController struct {
 	waiting        bool
 	botSpeaking    bool
 	userTurn       bool
+	replyOwed      bool
 	calls          map[string]struct{}
 	work           map[string]struct{}
 	quietSince     time.Time
@@ -125,10 +127,12 @@ func (c *UserIdleController) ProcessFrame(frame frames.Frame) {
 		}
 	case *frames.BotStartedSpeakingFrame:
 		c.botSpeaking = true
+		c.replyOwed = false
 		c.waiting = false
 		c.quietSince = time.Time{}
 		c.cancelLocked()
 	case *frames.UserStartedSpeakingFrame:
+		c.replyOwed = false
 		c.waiting = false
 		c.userTurn = true
 		c.quietSince = time.Time{}
@@ -139,8 +143,11 @@ func (c *UserIdleController) ProcessFrame(frame frames.Frame) {
 			c.quietSince = c.now()
 		}
 	case *frames.LLMMarkerResponseFrame:
-		if f.Kind == markerKindSilent && c.quietLocked() {
-			c.startAfterBotTurnLocked()
+		if f.Kind == markerKindSilent {
+			c.replyOwed = false
+			if c.quietLocked() {
+				c.startAfterBotTurnLocked()
+			}
 		}
 	case *frames.FunctionCallsStartedFrame:
 		c.waiting = false
@@ -150,6 +157,9 @@ func (c *UserIdleController) ProcessFrame(frame frames.Frame) {
 		c.cancelLocked()
 	case *frames.FunctionCallResultFrame:
 		if f.Properties == nil || f.Properties.IsFinal {
+			if _, ok := c.calls[f.ToolCallID]; ok && functionResultRunsLLM(f) && f.Delivery != llm.ResultDeliverySilent {
+				c.replyOwed = true
+			}
 			c.settleCallLocked(f.ToolCallID)
 		}
 	case *frames.FunctionCallCancelFrame:
@@ -165,7 +175,9 @@ func (c *UserIdleController) ProcessFrame(frame frames.Frame) {
 			return
 		}
 		delete(c.work, f.WorkID)
-		if len(c.work) == 0 && c.quietLocked() {
+		if len(c.work) == 0 && c.replyOwed {
+			c.cancelLocked()
+		} else if len(c.work) == 0 && c.quietLocked() {
 			if len(c.calls) == 0 {
 				c.waiting = true
 			}

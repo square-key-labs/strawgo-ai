@@ -161,20 +161,20 @@ func (s *STTService) bytesFor(d time.Duration) int {
 	return int(d.Seconds()*float64(s.SampleRate())) * 2
 }
 
-func (s *STTService) Finalize() {
+func (s *STTService) Finalize() bool {
 	if !s.vadEndpoint {
-		return
+		return false
 	}
 	session := s.session.Load()
 	if session == nil {
-		return
+		return false
 	}
 	if len(s.buf) >= s.bytesFor(minTail) {
 		session.SendDroppable(websocket.BinaryMessage, s.buf)
 		s.buf = nil
 	}
 	s.forced.Store(true)
-	session.Send(websocket.TextMessage, forceEndpointMessage)
+	return session.Send(websocket.TextMessage, forceEndpointMessage)
 }
 
 func (s *STTService) Disconnect(graceful bool) {

@@ -44,6 +44,7 @@ type peer struct {
 type peerOpts struct {
 	answerCodecs []codec
 	referNotify  int
+	referBye     bool
 	realm        string
 	users        map[string]string
 	challengeInv bool
@@ -452,15 +453,26 @@ func (p *peer) onRefer(req *sip.Request, tx sip.ServerTransaction) {
 		_ = tx.Respond(sip.NewResponseFromRequest(req, 481, "No Call", nil))
 		return
 	}
+	notify := sip.NewRequest(sip.NOTIFY, c.target())
+	notify.SetTransport(strings.ToUpper(p.network))
+	notify.AppendHeader(sip.NewHeader("Event", "refer"))
+	notify.AppendHeader(sip.NewHeader("Subscription-State", "terminated;reason=noresource"))
+	notify.AppendHeader(sip.NewHeader("Content-Type", "message/sipfrag;version=2.0"))
+	notify.SetBody([]byte(fmt.Sprintf("SIP/2.0 %d Done", p.options().referNotify)))
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	if p.options().referBye {
+		defer cancel()
+		_, _ = c.dialog().Do(ctx, notify)
+		if c.ds != nil {
+			_ = c.ds.Bye(ctx)
+		} else {
+			_ = c.dc.Bye(ctx)
+		}
+		_ = tx.Respond(sip.NewResponseFromRequest(req, sip.StatusAccepted, "Accepted", nil))
+		return
+	}
 	_ = tx.Respond(sip.NewResponseFromRequest(req, sip.StatusAccepted, "Accepted", nil))
 	go func() {
-		notify := sip.NewRequest(sip.NOTIFY, c.target())
-		notify.SetTransport(strings.ToUpper(p.network))
-		notify.AppendHeader(sip.NewHeader("Event", "refer"))
-		notify.AppendHeader(sip.NewHeader("Subscription-State", "terminated;reason=noresource"))
-		notify.AppendHeader(sip.NewHeader("Content-Type", "message/sipfrag;version=2.0"))
-		notify.SetBody([]byte(fmt.Sprintf("SIP/2.0 %d Done", p.options().referNotify)))
-		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 		defer cancel()
 		_, _ = c.dialog().Do(ctx, notify)
 	}()

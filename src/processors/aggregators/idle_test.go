@@ -145,6 +145,17 @@ func TestUserIdleController(t *testing.T) {
 			idleFrame(frames.NewUserWaitingTimeoutUpdateFrame(time.Second)), elapse(time.Second),
 			idleFrame(frames.NewUserWaitingTimeoutUpdateFrame(0)), idleFrame(frames.NewLLMMarkerResponseFrame("", "", "silent", nil)), elapse(idle),
 		}, []string{"waiting 1s"}},
+		{"async result that runs the LLM leaves idle to the reply", []idleStep{
+			idleFrame(frames.NewUserStartedSpeakingFrame()), idleFrame(frames.NewUserStoppedSpeakingFrame()),
+			callsStarted("a"), idleFrame(frames.NewBackgroundWorkStartedFrame("a")),
+			result("a"), idleFrame(frames.NewBackgroundWorkFinishedFrame("a")), elapse(2 * idle),
+			idleFrame(frames.NewBotStartedSpeakingFrame()), idleFrame(frames.NewBotStoppedSpeakingFrame()), elapse(idle),
+		}, []string{"idle"}},
+		{"async result that does not run the LLM hands over to idle", []idleStep{
+			callsStarted("a"), idleFrame(frames.NewBackgroundWorkStartedFrame("a")),
+			idleFrame(frames.NewFunctionCallResultFrame("a", "f", "ok", new(bool))),
+			idleFrame(frames.NewBackgroundWorkFinishedFrame("a")), elapse(idle),
+		}, []string{"idle"}},
 		{"idle timeout update leaves waiting alone", []idleStep{
 			idleFrame(frames.NewBackgroundWorkStartedFrame("job")), idleFrame(frames.NewBotStoppedSpeakingFrame()),
 			idleFrame(frames.NewUserIdleTimeoutUpdateFrame(time.Second)), elapse(waiting),

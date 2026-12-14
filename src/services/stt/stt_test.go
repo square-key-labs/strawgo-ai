@@ -812,3 +812,45 @@ func TestSecondFinalizeConfirmationIsNotFinalizedAgain(t *testing.T) {
 		t.Fatalf("one finalize request produced %d finalized transcripts", n)
 	}
 }
+
+type skippedFinalizeStream struct {
+	*fakeStream
+}
+
+func (s *skippedFinalizeStream) Finalize() bool { return false }
+
+func TestSkippedFinalizeDoesNotStripNextTurnFinalized(t *testing.T) {
+	p := &skippedFinalizeStream{fakeStream: newFakeStream()}
+	r := newRig(t, NewStreaming("stt", p, Options{}), nil)
+	s := p.getSink(t)
+
+	speechTurn(t, r)
+	r.send(frames.NewVADUserStartedSpeakingFrame(0.2))
+	r.systemBarrier(t)
+	s.Transcript(Transcript{Text: "hello world", Final: true, Finalized: true})
+
+	fs := r.down.waitFor(t, "transcript", atLeast[*frames.TranscriptionFrame](1))
+	if !ofType[*frames.TranscriptionFrame](fs)[0].Finalized {
+		t.Fatal("finalized transcript stripped as the answer to a finalize that was never sent")
+	}
+}
+
+func TestFinalizeAfterFinalizedClauseIsConfirmed(t *testing.T) {
+	p := newFakeStream()
+	r := newRig(t, NewStreaming("stt", p, Options{}), nil)
+	s := p.getSink(t)
+
+	r.send(frames.NewVADUserStartedSpeakingFrame(0.2))
+	r.systemBarrier(t)
+	s.Transcript(Transcript{Text: "first clause", Final: true, Finalized: true})
+	r.down.waitFor(t, "first clause", atLeast[*frames.TranscriptionFrame](1))
+	r.send(frames.NewVADUserStoppedSpeakingFrame(0))
+	r.systemBarrier(t)
+	s.Transcript(Transcript{Text: "second clause", Final: true})
+	s.Transcript(Transcript{Final: true, Finalized: true})
+	r.dataBarrier(t)
+
+	if n := len(ofType[*frames.TranscriptionFinalizedFrame](r.down.snapshot())); n != 1 {
+		t.Fatalf("finalized frames = %d, want 1", n)
+	}
+}

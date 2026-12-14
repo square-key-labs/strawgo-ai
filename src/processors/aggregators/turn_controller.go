@@ -372,9 +372,12 @@ func (c *userTurnController) reschedule(now time.Time) {
 
 func (c *userTurnController) close() {
 	c.timerMu.Lock()
-	defer c.timerMu.Unlock()
 	c.closed = true
 	if c.timer != nil {
 		c.timer.Stop()
+	}
+	c.timerMu.Unlock()
+	for _, st := range c.strategies.StopStrategies {
+		st.Reset()
 	}
 }

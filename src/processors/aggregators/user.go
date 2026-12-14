@@ -100,9 +100,10 @@ func NewLLMUserAggregatorWithParams(c *llm.Context, params UserAggregatorParams)
 }
 
 func (u *LLMUserAggregator) Stop() error {
+	err := u.BaseProcessor.Stop()
 	u.turn.close()
 	u.idle.Stop()
-	return u.BaseProcessor.Stop()
+	return err
 }
 
 func (u *LLMUserAggregator) UserTurnActive() bool {
@@ -191,7 +192,7 @@ func (u *LLMUserAggregator) HandleFrame(ctx context.Context, frame frames.Frame,
 				u.context.Add(f.Messages...)
 				u.assistant.applied.Store(f, struct{}{})
 			}
-			err = u.PushFrame(frame, direction)
+			err = u.PushFrame(frame, frames.Downstream)
 		} else if _, run := u.applyMessagesFrame(frame); run {
 			err = u.pushContext()
 		}

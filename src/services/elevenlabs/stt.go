@@ -363,13 +363,12 @@ func (s *RealtimeSTTService) SendAudio(audio []byte) {
 	session.SendDroppable(websocket.TextMessage, s.chunk(pcm))
 }
 
-func (s *RealtimeSTTService) Finalize() {
+func (s *RealtimeSTTService) Finalize() bool {
 	if s.commit != CommitManual {
-		return
+		return false
 	}
-	if session := s.session.Load(); session != nil && session.Connected() {
-		session.Send(websocket.TextMessage, s.commitMsg)
-	}
+	session := s.session.Load()
+	return session != nil && session.Connected() && session.Send(websocket.TextMessage, s.commitMsg)
 }
 
 func (s *RealtimeSTTService) Disconnect(graceful bool) {

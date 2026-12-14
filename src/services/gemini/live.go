@@ -143,6 +143,7 @@ func (s *LiveService) restart() {
 	s.mu.Lock()
 	s.resumeHandle = ""
 	s.contextSent = false
+	s.contentAwaiting = false
 	s.mu.Unlock()
 	s.out.Interrupt()
 	s.socket.Reconnect()
@@ -178,6 +179,7 @@ func (s *LiveService) HandleFrame(ctx context.Context, frame frames.Frame, direc
 		if s.out.Responding() {
 			s.suppress = true
 		}
+		s.contentAwaiting = false
 		s.mu.Unlock()
 		s.out.Interrupt()
 	case *frames.UserStartedSpeakingFrame:
@@ -246,6 +248,7 @@ func (s *LiveService) onDisconnect(error) {
 	s.mu.Lock()
 	if s.resumeHandle == "" {
 		s.contextSent = false
+		s.contentAwaiting = false
 	}
 	s.mu.Unlock()
 }
@@ -437,7 +440,9 @@ func (s *LiveService) handleContext(c *llm.Context, direction frames.FrameDirect
 	}
 	s.mu.Lock()
 	complete := direction == frames.Upstream && s.contentAwaiting
-	s.contentAwaiting = false
+	if complete {
+		s.contentAwaiting = false
+	}
 	s.mu.Unlock()
 	if complete {
 		s.out.MarkRequest()

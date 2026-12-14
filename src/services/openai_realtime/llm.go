@@ -271,6 +271,7 @@ func (s *LLMService) onDisconnect(error) {
 	s.conversationSetup = false
 	s.responseActive = false
 	s.responseOwed = false
+	s.resultsAwaiting = false
 	s.current = nil
 	s.openCalls = make(map[string]string)
 	s.mu.Unlock()
@@ -503,6 +504,7 @@ func (s *LLMService) handleInterruption() {
 	s.mu.Lock()
 	active := s.responseActive
 	s.responseOwed = false
+	s.resultsAwaiting = false
 	item := s.current
 	s.current = nil
 	s.mu.Unlock()

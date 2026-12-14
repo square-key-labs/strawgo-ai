@@ -706,3 +706,23 @@ func TestAssistantAggregator_GroupWaitsForCallsSettlingOneAfterAnother(t *testin
 		}
 	}
 }
+
+func TestAssistantAggregator_InterruptionClosesTurnBeforeNextTurnQueuedBehindIt(t *testing.T) {
+	c := llm.NewContext(llm.User("first"))
+	var stops []string
+	a, down, _ := startAssistantWith(t, c, &AssistantAggregatorParams{OnAssistantTurnStopped: func(text string, interrupted bool) {
+		stops = append(stops, fmt.Sprintf("%s|%v", text, interrupted))
+	}})
+	sendAsst(t, a, down, frames.NewLLMFullResponseStartFrame())
+	sendAsst(t, a, down, frames.NewLLMTextFrame("turn one "))
+
+	_ = a.QueueFrame(frames.NewInterruptionFrame(), frames.Downstream)
+	_ = a.QueueFrame(frames.NewLLMFullResponseStartFrame(), frames.Downstream)
+	_ = a.QueueFrame(frames.NewLLMTextFrame("turn two"), frames.Downstream)
+	_ = a.QueueFrame(frames.NewLLMFullResponseEndFrame(), frames.Downstream)
+	settle(t, a, down)
+
+	if want := []string{"turn one |true", "turn two|false"}; !slices.Equal(stops, want) {
+		t.Fatalf("turn stops = %q, want %q", stops, want)
+	}
+}

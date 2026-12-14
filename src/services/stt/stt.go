@@ -52,8 +52,16 @@ type Finalizer interface {
 	Finalize()
 }
 
+type RequestFinalizer interface {
+	Finalize() bool
+}
+
 type SettingsApplier interface {
 	ApplySettings(settings frames.STTSettings) error
+}
+
+type SettingsDeltaApplier interface {
+	ApplySettingsDelta(delta frames.STTSettings) error
 }
 
 type Options struct {
@@ -100,7 +108,6 @@ type Base struct {
 	finalizeRequested bool
 	finalizeStale     bool
 	finalizeAnswered  bool
-	finalSeen         bool
 
 	transformsMu sync.RWMutex
 	transforms   []*textTransform
@@ -152,7 +159,10 @@ func (b *Base) UpdateSettings(delta frames.STTSettings) error {
 	b.settings = b.settings.Merge(delta)
 	current := b.settings
 	b.settingsMu.Unlock()
-	if applier, ok := b.provider().(SettingsApplier); ok {
+	switch applier := b.provider().(type) {
+	case SettingsDeltaApplier:
+		return applier.ApplySettingsDelta(delta)
+	case SettingsApplier:
 		return applier.ApplySettings(current)
 	}
 	return nil
@@ -195,7 +205,6 @@ func (b *Base) acceptFinalized(confirmationOnly bool) bool {
 	case confirmationOnly || b.finalizeAnswered:
 		return false
 	}
-	b.finalSeen = true
 	return true
 }
 
@@ -334,7 +343,7 @@ func (b *Base) userStarted() {
 	b.userSpeaking = true
 	b.finalizeMu.Lock()
 	b.finalizeStale = b.finalizeRequested
-	b.finalizeRequested, b.finalizeAnswered, b.finalSeen = false, false, false
+	b.finalizeRequested, b.finalizeAnswered = false, false
 	b.finalizeMu.Unlock()
 	b.cancelTTFB()
 	if b.segmented != nil {
@@ -348,10 +357,16 @@ func (b *Base) userStopped(speechEnd time.Time) {
 	}
 	b.userSpeaking = false
 	b.armTTFB(speechEnd)
-	if finalizer, ok := b.stream.(Finalizer); ok {
-		b.finalizeMu.Lock()
-		b.finalizeRequested, b.finalizeStale = !b.finalSeen, false
-		b.finalizeMu.Unlock()
+	switch finalizer := b.stream.(type) {
+	case RequestFinalizer:
+		b.RequestFinalize()
+		if !finalizer.Finalize() {
+			b.finalizeMu.Lock()
+			b.finalizeRequested = false
+			b.finalizeMu.Unlock()
+		}
+	case Finalizer:
+		b.RequestFinalize()
 		finalizer.Finalize()
 	}
 	if b.segmented != nil {

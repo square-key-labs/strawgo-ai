@@ -701,3 +701,55 @@ func TestOpenAIRealtimeLLM_AppendedMessagesAnsweredWhenContextComesBack(t *testi
 		t.Fatal("no response.create when the context came back upstream")
 	}
 }
+
+func TestOpenAIRealtimeLLM_AppendedContentDroppedOnInterruptionAndReconnect(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		after func(t *testing.T, h *llmRealtimeHarness)
+	}{
+		{"interruption", func(t *testing.T, h *llmRealtimeHarness) {
+			if err := h.service.HandleFrame(context.Background(), frames.NewInterruptionFrame(), frames.Downstream); err != nil {
+				t.Fatal(err)
+			}
+		}},
+		{"dropped connection", func(t *testing.T, h *llmRealtimeHarness) {
+			h.server.dropConnection()
+			if _, ok := h.server.waitMessage(2*time.Second, hasTypeLLM("session.update")); !ok {
+				t.Fatal("did not reconnect")
+			}
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			h := newLLMRealtimeHarness(t, LLMConfig{APIKey: "k", SystemInstruction: "x", Backoff: realtime.Backoff{Initial: 10 * time.Millisecond, Max: 20 * time.Millisecond}})
+			defer h.close()
+			ctx := context.Background()
+			c := llm.NewContext(llm.System("x"))
+			if err := h.service.HandleFrame(ctx, frames.NewLLMContextFrame(c), frames.Downstream); err != nil {
+				t.Fatal(err)
+			}
+			if _, ok := h.server.waitMessage(2*time.Second, hasTypeLLM("response.create")); !ok {
+				t.Fatal("no initial response.create")
+			}
+			h.server.send(map[string]any{"type": "response.created"})
+			h.server.send(map[string]any{"type": "response.done", "response": map[string]any{"status": "completed"}})
+			if _, ok := h.downstream.waitForFrame(2*time.Second, llmIsType[*frames.LLMFullResponseEndFrame]); !ok {
+				t.Fatal("first response never ended")
+			}
+			note := llm.User("note")
+			if err := h.service.HandleFrame(ctx, frames.NewLLMMessagesAppendFrame([]llm.Message{note}, false), frames.Downstream); err != nil {
+				t.Fatal(err)
+			}
+			if _, ok := h.server.waitMessage(2*time.Second, hasTypeLLM("conversation.item.create")); !ok {
+				t.Fatal("note not sent")
+			}
+			c.Add(note)
+			tc.after(t, h)
+			if err := h.service.HandleFrame(ctx, frames.NewLLMContextFrame(c), frames.Upstream); err != nil {
+				t.Fatal(err)
+			}
+			if msg, ok := h.server.waitMessage(300*time.Millisecond, hasTypeLLM("response.create")); ok {
+				t.Fatalf("stale response.create: %v", msg)
+			}
+		})
+	}
+}

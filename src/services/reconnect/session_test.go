@@ -625,3 +625,30 @@ func TestNoGoroutineGrowthAfterClose(t *testing.T) {
 		time.Sleep(5 * time.Millisecond)
 	}
 }
+
+func TestPermanentHandshakeRejectionGivesUpAtOnce(t *testing.T) {
+	var attempts atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		attempts.Add(1)
+		http.Error(w, "invalid api key", http.StatusUnauthorized)
+	}))
+	defer srv.Close()
+	var mu sync.Mutex
+	var errs []error
+	s := New(Config{
+		Endpoint: func() (string, http.Header) { return "ws" + strings.TrimPrefix(srv.URL, "http"), nil },
+		OnError: func(err error, _ bool) {
+			mu.Lock()
+			errs = append(errs, err)
+			mu.Unlock()
+		},
+	})
+	s.Start(context.Background())
+	waitClosed(t, s.Done(), "session to give up")
+	mu.Lock()
+	defer mu.Unlock()
+	var gaveUp *GaveUpError
+	if attempts.Load() != 1 || len(errs) != 1 || !errors.As(errs[0], &gaveUp) || frames.ClassifyError(errs[0]) != frames.ErrorCategoryAuthentication {
+		t.Fatalf("attempts = %d, errors = %v; want one attempt and one authentication give-up", attempts.Load(), errs)
+	}
+}

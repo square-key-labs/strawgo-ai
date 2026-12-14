@@ -15,6 +15,7 @@ import (
 	"github.com/gorilla/websocket"
 	"github.com/square-key-labs/strawgo-ai/src/frames"
 	"github.com/square-key-labs/strawgo-ai/src/processors"
+	"github.com/square-key-labs/strawgo-ai/src/services/tts"
 )
 
 type collector struct {
@@ -261,5 +262,35 @@ func TestCartesiaTTS_ThaiKeepsWrittenText(t *testing.T) {
 	}
 	if got := strings.Join(parts, "|"); got != "ส|วั|ส|ดี| คุ|ณ" {
 		t.Fatalf("word frames %q", got)
+	}
+}
+
+func TestCartesiaTTS_OpeningBracketKeepsItsSpace(t *testing.T) {
+	s := NewTTSService(TTSConfig{APIKey: "k", VoiceID: "v", Language: "zh"})
+	s.pending["c1"] = "你好 「世界」"
+	var raw []tts.Word
+	for _, w := range []string{"你", "好", "「", "世", "界", "」"} {
+		raw = append(raw, tts.Word{Text: w})
+	}
+	var b strings.Builder
+	for _, w := range s.spaceCharacters("c1", mergeMarks(raw)) {
+		b.WriteString(w.Text)
+	}
+	if b.String() != "你好 「世界」" {
+		t.Fatalf("words rebuilt as %q", b.String())
+	}
+}
+
+func TestCartesiaTTS_WrittenTextKeptOnlyForCharacterLanguages(t *testing.T) {
+	en := NewTTSService(TTSConfig{APIKey: "k", VoiceID: "v", Language: "en"})
+	_ = en.Speak("c1", "Hello there")
+	zh := NewTTSService(TTSConfig{APIKey: "k", VoiceID: "v", Language: "zh"})
+	_ = zh.Speak("c1", "你好")
+	if len(en.pending) != 0 || zh.pending["c1"] != "你好" {
+		t.Fatalf("pending en=%v zh=%v", en.pending, zh.pending)
+	}
+	zh.Disconnect(false)
+	if len(zh.pending) != 0 {
+		t.Fatalf("pending after disconnect = %v", zh.pending)
 	}
 }

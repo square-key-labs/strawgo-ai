@@ -151,8 +151,12 @@ func parseOutputFormat(format string) (int, string, int) {
 	}
 }
 
+func (s *TTSService) pcm() bool {
+	return s.outputFormat == "" || strings.HasPrefix(s.outputFormat, "pcm_")
+}
+
 func (s *TTSService) format() string {
-	if s.outputFormat != "" && !strings.HasPrefix(s.outputFormat, "pcm_") {
+	if !s.pcm() {
 		return s.outputFormat
 	}
 	return "pcm_" + strconv.Itoa(s.requestRate())
@@ -369,7 +373,7 @@ func (s *TTSService) onMessage(sink tts.Sink, data []byte) {
 
 func (s *TTSService) resampled(contextID string, audio []byte) []byte {
 	rate, outRate := s.requestRate(), s.SampleRate()
-	if rate == outRate {
+	if rate == outRate || !s.pcm() {
 		return audio
 	}
 	s.mu.Lock()
@@ -451,6 +455,9 @@ func (s *TTSService) Synthesize(ctx context.Context, req tts.Request) (io.ReadCl
 		msg, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
 		resp.Body.Close()
 		return nil, fmt.Errorf("elevenlabs HTTP %d: %s", resp.StatusCode, strings.TrimSpace(string(msg)))
+	}
+	if !s.pcm() {
+		return resp.Body, nil
 	}
 	return tts.NewReadCloser(tts.ResampleReader(resp.Body, s.requestRate(), req.SampleRate), resp.Body), nil
 }

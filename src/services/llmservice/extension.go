@@ -54,6 +54,11 @@ type RequestObserver interface {
 	ObserveRequest(snapshot llm.Snapshot)
 }
 
+type Stopper interface {
+	Extension
+	Stop()
+}
+
 type Host interface {
 	Push(frame frames.Frame, direction frames.FrameDirection)
 	RunCalls(c *llm.Context, calls []llm.ToolCall)
@@ -102,6 +107,9 @@ func (s *Service) attach(ext Extension) {
 
 func (s *Service) releaseExtensions() {
 	for _, ext := range s.exts() {
+		if st, ok := ext.(Stopper); ok {
+			st.Stop()
+		}
 		owners.CompareAndDelete(ext, s)
 	}
 }

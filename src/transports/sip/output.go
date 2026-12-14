@@ -155,9 +155,25 @@ func (p *OutputProcessor) dropTransfer(f *frames.TransferCallFrame) {
 	f.Complete(serializers.ErrTransferCancelled)
 }
 
+func (p *OutputProcessor) drainQueue() {
+	for {
+		select {
+		case it := <-p.queue:
+			p.dropItem(it)
+		default:
+			return
+		}
+	}
+}
+
 func (p *OutputProcessor) enqueue(ctx context.Context, it outItem) {
 	select {
 	case p.queue <- it:
+		select {
+		case <-p.senderDone:
+			p.drainQueue()
+		default:
+		}
 	case <-ctx.Done():
 		p.dropItem(it)
 	case <-p.senderDone:
@@ -365,6 +381,7 @@ func newPacer(out *OutputProcessor) *pacer {
 }
 
 func (p *pacer) run(ctx context.Context) {
+	defer p.out.drainQueue()
 	defer close(p.done)
 	defer p.shutdown()
 	for {
@@ -395,16 +412,8 @@ func (p *pacer) run(ctx context.Context) {
 func (p *pacer) shutdown() {
 	p.timer.Stop()
 	p.botStopped()
-	for {
-		select {
-		case it := <-p.out.queue:
-			p.out.dropItem(it)
-		default:
-			if p.hasHeld {
-				p.out.dropItem(p.held)
-			}
-			return
-		}
+	if p.hasHeld {
+		p.out.dropItem(p.held)
 	}
 }
 
@@ -628,12 +637,17 @@ func (p *pacer) broadcast(ctor func() frames.Frame) {
 }
 
 func (p *pacer) onInterrupt() {
-	p.buf = p.buf[:0]
-	p.bufCtx = nil
+	if !alive(p.bufCtx) {
+		p.buf = p.buf[:0]
+	}
 	if p.hasHeld && !alive(p.held.ctx) {
 		p.held, p.hasHeld = outItem{}, false
 	}
-	defer p.botStopped()
+	defer func() {
+		if len(p.buf) == 0 {
+			p.botStopped()
+		}
+	}()
 	for !p.hasHeld {
 		select {
 		case it := <-p.out.queue:

@@ -1225,3 +1225,44 @@ func TestNodeEnteredOrderAgainstNodeFramesAndActions(t *testing.T) {
 		t.Fatalf("order = %v\nwant    %v", got, want)
 	}
 }
+
+func TestCallsFromAnotherGoroutineDuringOnNodeEnteredWait(t *testing.T) {
+	inCallback := make(chan struct{})
+	release := make(chan struct{})
+	h := newHarness(t, newFakeProvider(nil), func(cfg *flows.Config) {
+		cfg.OnNodeEntered = func(m *flows.Manager, e flows.NodeEntered) {
+			if e.Node == "a" {
+				close(inCallback)
+				<-release
+			}
+		}
+	})
+	a := &flows.Node{Name: "a", TaskMessages: []llm.Message{llm.Developer("a")}, WaitForUser: true}
+	initialized := make(chan error, 1)
+	go func() { initialized <- h.manager.Initialize(context.Background(), a) }()
+	waitClosed(t, inCallback, "OnNodeEntered")
+
+	bad := &flows.Node{Name: "bad", TaskMessages: []llm.Message{llm.Developer("b")}, Functions: []flows.Function{{Name: ""}}}
+	setNode := make(chan error, 1)
+	go func() { setNode <- h.manager.SetNode(context.Background(), bad) }()
+	closed := make(chan struct{})
+	go func() {
+		time.Sleep(20 * time.Millisecond)
+		h.manager.Close()
+		close(closed)
+	}()
+
+	select {
+	case err := <-setNode:
+		t.Fatalf("SetNode returned %v while OnNodeEntered was still running", err)
+	case <-closed:
+		t.Fatal("Close returned while OnNodeEntered was still running")
+	case <-time.After(100 * time.Millisecond):
+	}
+	close(release)
+	waitClosed(t, closed, "Close")
+	if err := <-setNode; err == nil {
+		t.Fatal("SetNode of an invalid node returned nil")
+	}
+	<-initialized
+}

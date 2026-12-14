@@ -76,7 +76,9 @@ func newCrypto(tag int) (*sdpCrypto, error) {
 func (m *mediaSession) offer(secure bool) ([]byte, error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	if secure && m.localCrypto == nil {
+	if !secure {
+		m.localCrypto = nil
+	} else if m.localCrypto == nil {
 		c, err := newCrypto(1)
 		if err != nil {
 			return nil, err
@@ -118,6 +120,9 @@ func (m *mediaSession) answer(d sdpDesc) ([]byte, error) {
 }
 
 func (m *mediaSession) applyAnswer(d sdpDesc) error {
+	if d.secure && d.crypto == nil {
+		return errNoCrypto
+	}
 	if m.require && d.crypto == nil {
 		return ErrSRTPRequired
 	}
@@ -138,7 +143,7 @@ func (m *mediaSession) applyLocked(d sdpDesc, codecs []codec) error {
 		m.dir = dirInactive
 	}
 	if d.crypto == nil || m.localCrypto == nil {
-		m.enc, m.dec, m.remoteKey = nil, nil, nil
+		m.enc, m.dec, m.remoteKey, m.localCrypto = nil, nil, nil, nil
 		return nil
 	}
 	if m.enc == nil {

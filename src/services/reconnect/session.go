@@ -315,7 +315,7 @@ func (s *Session) run(ctx context.Context) {
 				return
 			}
 			handshakeFailures++
-			if handshakeFailures >= maxHandshakeFailures {
+			if handshakeFailures >= maxHandshakeFailures || frames.ClassifyError(err).IsPermanent() {
 				s.report(&GaveUpError{Attempts: handshakeFailures, Err: err}, false)
 				return
 			}

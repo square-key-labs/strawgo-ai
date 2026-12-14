@@ -323,7 +323,7 @@ func newAnthropic() *llmservice.Service {
 | `Temperature` | `float64` | 0 (not sent) | Sent only when greater than 0. |
 | `MaxTokens` | `int` | 0 (not sent) | Sent only when greater than 0. |
 | `BaseURL` | `string` | `https://generativelanguage.googleapis.com/v1beta` | API root. |
-| `Thinking` | `*gemini.Thinking` | nil | `Budget` (`thinkingBudget`), `Level` (`thinkingLevel`), `IncludeThoughts`. When nil, the lowest setting the model supports is sent: `thinkingBudget` 0 for `gemini-2.5-flash` and `-lite`, 128 for `gemini-2.5-pro`, `thinkingLevel` `minimal` or `low` for Gemini 3 and later and Gemma 4. Other models get no thinking config. |
+| `Thinking` | `*gemini.Thinking` | nil | `Budget` (`thinkingBudget`), `Level` (`thinkingLevel`), `IncludeThoughts`. When nil, the lowest setting the model supports is sent: `thinkingBudget` 0 for `gemini-2.5-flash-lite`, `thinkingLevel` `minimal` or `low` for Gemini 3 and later and Gemma 4. `gemini-2.5-flash` and `gemini-2.5-pro` are served by Google as `gemini-3.5-flash-lite` and `gemini-3.8-flash`, so they get `thinkingLevel` `minimal` and `low`, and a `Budget` set for them logs a warning. Other models get no thinking config. |
 | `UseProviderThinkingDefault` | `bool` | false | When true and `Thinking` is nil, no thinking config is sent, so the model's own default applies. |
 | `SafetySettings` | `[]map[string]any` | none | Sent as `safetySettings`. |
 | `HTTPClient` | `*http.Client` | a client with connect and header timeouts | |

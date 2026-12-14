@@ -120,7 +120,7 @@ func (s *SpeechTimeoutUserTurnStopStrategy) handleTranscription(frame any, now t
 		return
 	}
 	if !s.vadSpeaking && !s.vadStopped {
-		s.sttDone = true
+		s.sttDone = !moreRunsFollow(frame)
 		s.startUserSpeechTimer(now)
 		s.expire(now)
 	}

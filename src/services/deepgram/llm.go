@@ -40,6 +40,9 @@ func llmOptions(cfg LLMConfig) []openaicompat.Option {
 					logger.Warn("[DeepgramLLM] Deepgram /v1/think does not support %s; ignoring", field)
 				}
 			}
+			if cfg.ReasoningEffort != "" {
+				body["reasoning_effort"] = cfg.ReasoningEffort
+			}
 			if cfg.MIPOptOut != nil {
 				body["mip_opt_out"] = *cfg.MIPOptOut
 			}
