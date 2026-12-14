@@ -187,7 +187,7 @@ Each package below has `NewLLMService(cfg LLMConfig) *llmservice.Service`, `NewP
 | `perplexity` | `https://api.perplexity.ai` | `sonar` | `PERPLEXITY_API_KEY` | `developer` becomes `user`; no `stream_options`; tools are never sent; no `seed` |
 | `qwen` | `https://dashscope-intl.aliyuncs.com/compatible-mode/v1` | `qwen-plus` | `DASHSCOPE_API_KEY` | `developer` becomes `user` |
 | `sambanova` | `https://api.sambanova.ai/v1` | `gemma-4-31B-it` | `SAMBANOVA_API_KEY` | `developer` becomes `user`; the default follows Pipecat, which says SambaNova retired `Meta-Llama-3.3-70B-Instruct`; SambaNova's public model list did not confirm that retirement as of 2026-12-07 |
-| `sarvam` | `https://api.sarvam.ai/v2` (`/v1` when `Model`, or `Settings.Model` if `Model` is empty, is `sarvam-105b-conversations`; fixed at construction) | `sarvam-105b` | `SARVAM_API_KEY` | key sent as `api-subscription-key`; `developer` becomes `user`; no `stream_options`; unknown models (see `sarvam.LLMModels`) log a warning; `reasoning_effort` defaults to `none` for `deepseekv4.1-flash` and `gemma4` and `low` for `glm5.3`, overridden by `Extra["reasoning_effort"]` or turned off by `UseProviderThinkingDefault`; constructors are `NewLLMService` and `NewLLMProvider`. Changed: the old default `sarvam-m` on `/v1` was replaced, and `LLMOptions()` and `DefaultLLMBaseURL` were removed (use `DefaultLLMAPIURL`). |
+| `sarvam` | `https://api.sarvam.ai/v2` (`/v1` when `Model`, or `Settings.Model` if `Model` is empty, is `sarvam-105b-conversations`; fixed at construction) | `sarvam-105b` | `SARVAM_API_KEY` | key sent as `api-subscription-key`; `developer` becomes `user`; no `stream_options`; unknown models (see `sarvam.LLMModels`) log a warning; `reasoning_effort` defaults to `none` for `deepseekv4.1-flash`, `deepseekv4.1-flash-1017`, `deepseekv4.1-flash-1017-interactive`, `gemma4` and `qwen38-27b` and `low` for `glm5.3` and `glm5.3-flash`, overridden by `Extra["reasoning_effort"]` or turned off by `UseProviderThinkingDefault`; constructors are `NewLLMService` and `NewLLMProvider`. Changed: the old default `sarvam-m` on `/v1` was replaced, and `LLMOptions()` and `DefaultLLMBaseURL` were removed (use `DefaultLLMAPIURL`). |
 | `together` | `https://api.together.xyz/v1` | `zai-org/GLM-5.2` | `TOGETHER_API_KEY` | `developer` becomes `user` |
 | `xai` | `https://api.x.ai/v1` | `grok-4.20-non-reasoning` | `XAI_API_KEY` | when the reported total counts reasoning tokens separately, they are added to completion tokens |
 
@@ -375,6 +375,7 @@ func newVertex() (*llmservice.Service, error) {
 | `MaxTokens` | `int` | 4096 | |
 | `StopSequences` | `[]string` | none | Overridable per request with `Extra["stop_sequences"]`. |
 | `Latency` | `string` | none | Performance config latency; overridable with `Extra["latency"]`. |
+| `ServiceTier` | `string` | none (standard tier) | `reserved`, `priority`, `default` or `flex`, sent as Converse's `serviceTier.type`; a model without that tier rejects the request. Overridable with `Extra["service_tier"]`. |
 | `EnablePromptCaching` | `bool` | false | Overridable with `Extra["enable_prompt_caching"]`. |
 | `AdditionalModelRequestFields` | `map[string]any` | none | Model-specific fields; merged with `Extra["additional_model_request_fields"]`. |
 

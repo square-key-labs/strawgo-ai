@@ -12,6 +12,7 @@ import (
 	"strings"
 
 	"github.com/square-key-labs/strawgo-ai/src/frames"
+	"github.com/square-key-labs/strawgo-ai/src/services/httpclient"
 	"github.com/square-key-labs/strawgo-ai/src/services/tts"
 )
 
@@ -62,7 +63,7 @@ func NewTTSService(config TTSConfig) *TTSService {
 	}
 	client := config.HTTPClient
 	if client == nil {
-		client = &http.Client{}
+		client = httpclient.Default()
 	}
 	s := &TTSService{
 		subscriptionKey: config.SubscriptionKey,

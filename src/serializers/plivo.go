@@ -139,6 +139,9 @@ func (s *PlivoFrameSerializer) SerializePlaybackAck(correlationID string) (Messa
 }
 
 func (s *PlivoFrameSerializer) Deserialize(msg Message) (frames.Frame, error) {
+	if raw, ok := scanMediaPayload(msg.Data); ok {
+		return s.wire.decode(raw)
+	}
 	var m plivoMessage
 	if err := json.Unmarshal(msg.Data, &m); err != nil {
 		return nil, fmt.Errorf("plivo: %w", err)

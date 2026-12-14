@@ -77,7 +77,7 @@ func NewProvider(config LLMConfig) *Provider {
 	}
 	client := config.HTTPClient
 	if client == nil {
-		client = newHTTPClient()
+		client = defaultHTTPClient
 	}
 	return &Provider{
 		apiKey:   config.APIKey,
@@ -107,6 +107,8 @@ func NewLLMService(config LLMConfig, opts ...llmservice.Option) *llmservice.Serv
 	settings.MaxTokens = &maxTokens
 	return llmservice.New(p, append([]llmservice.Option{llmservice.WithName("Anthropic"), llmservice.WithSettings(settings)}, opts...)...)
 }
+
+var defaultHTTPClient = newHTTPClient()
 
 func newHTTPClient() *http.Client {
 	t := http.DefaultTransport.(*http.Transport).Clone()

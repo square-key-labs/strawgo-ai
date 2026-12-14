@@ -1,6 +1,7 @@
 package tts
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
@@ -267,6 +268,8 @@ func (b *Base) HandleFrame(ctx context.Context, frame frames.Frame, direction fr
 	case *frames.TTSSpeakFrame:
 		b.speakAlone(ctx, f.Text)
 		return nil
+	case *frames.AudioFrame:
+		return b.PushFrame(f, direction)
 	case *frames.TTSUpdateSettingsFrame:
 		if f.Service != nil && f.Service.Name() != b.Name() {
 			return b.pb.pass(f)
@@ -482,12 +485,20 @@ func (b *Base) synthesizeHTTP(ctx context.Context, id, text string) {
 		return
 	}
 	defer body.Close()
-	size := b.chunkBytes()
+	buf := make([]byte, b.chunkBytes())
+	held := 0
 	for {
-		buf := make([]byte, size)
-		n, err := io.ReadFull(body, buf)
-		if n > 0 && !b.pb.addAudio(id, buf[:n]) {
-			return
+		n, err := body.Read(buf[held:])
+		held += n
+		ready := held
+		if err == nil {
+			ready -= held % b.opts.BytesPerSample
+		}
+		if ready > 0 {
+			if !b.pb.addAudio(id, bytes.Clone(buf[:ready])) {
+				return
+			}
+			held = copy(buf, buf[ready:held])
 		}
 		if err != nil {
 			if !errors.Is(err, io.EOF) && !errors.Is(err, io.ErrUnexpectedEOF) && ctx.Err() == nil {

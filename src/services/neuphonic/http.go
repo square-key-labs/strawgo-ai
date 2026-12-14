@@ -11,6 +11,7 @@ import (
 	"net/url"
 	"strings"
 
+	"github.com/square-key-labs/strawgo-ai/src/services/httpclient"
 	"github.com/square-key-labs/strawgo-ai/src/services/tts"
 )
 
@@ -28,7 +29,7 @@ func NewHTTPTTSService(config TTSConfig) *HTTPTTSService {
 	}
 	client := config.HTTPClient
 	if client == nil {
-		client = &http.Client{}
+		client = httpclient.Default()
 	}
 	s := &HTTPTTSService{apiKey: config.APIKey, url: u, client: client}
 	s.Base = tts.NewHTTP("NeuphonicHTTPTTS", s, tts.Options{Settings: defaultSettings(config), SampleRate: config.SampleRate})

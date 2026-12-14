@@ -373,16 +373,19 @@ func inputAudio(pcm []byte, sampleRate int) *frames.AudioFrame {
 func audioFramePCM(rs *audio.Resampler, frame frames.Frame, outRate int) ([]byte, int, bool, error) {
 	var data []byte
 	var rate int
-	var meta map[string]interface{}
+	var hasMeta bool
 	switch f := frame.(type) {
 	case *frames.TTSAudioFrame:
-		data, rate, meta = f.Data, f.SampleRate, f.Metadata()
+		data, rate, hasMeta = f.Data, f.SampleRate, f.HasMetadata()
 	case *frames.AudioFrame:
-		data, rate, meta = f.Data, f.SampleRate, f.Metadata()
+		data, rate, hasMeta = f.Data, f.SampleRate, f.HasMetadata()
 	default:
 		return nil, 0, false, nil
 	}
-	codec, _ := meta["codec"].(string)
+	var codec string
+	if hasMeta {
+		codec, _ = frame.Metadata()["codec"].(string)
+	}
 	pcm, err := audio.DecodePCM16(nil, data, codec)
 	if err != nil {
 		return nil, 0, true, err
@@ -497,4 +500,30 @@ func appendJSONString(dst []byte, s string) []byte {
 
 func decodeBase64(s string) ([]byte, error) {
 	return base64.StdEncoding.DecodeString(s)
+}
+
+var (
+	mediaEventPrefix = []byte(`{"event":"media",`)
+	mediaPayloadKey  = []byte(`"payload":"`)
+)
+
+func scanMediaPayload(data []byte) ([]byte, bool) {
+	if !bytes.HasPrefix(data, mediaEventPrefix) || data[len(data)-1] != '}' {
+		return nil, false
+	}
+	i := bytes.Index(data, mediaPayloadKey)
+	if i < 0 {
+		return nil, false
+	}
+	p := data[i+len(mediaPayloadKey):]
+	j := bytes.IndexByte(p, '"')
+	if j <= 0 || bytes.IndexByte(p[:j], '\\') >= 0 {
+		return nil, false
+	}
+	raw := make([]byte, base64.StdEncoding.DecodedLen(j))
+	n, err := base64.StdEncoding.Decode(raw, p[:j])
+	if err != nil {
+		return nil, false
+	}
+	return raw[:n], true
 }

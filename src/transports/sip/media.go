@@ -16,6 +16,7 @@ const srtpReplayWindow = 64
 
 var (
 	errSkipPacket    = errors.New("sip: unusable RTP packet")
+	errRTCPPacket    = errors.New("sip: RTCP packet")
 	errNoCrypto      = errors.New("sip: SRTP offered without a supported crypto attribute")
 	errPlainRequired = errors.New("sip: SRTP required but the far end offered plain RTP")
 )
@@ -217,7 +218,13 @@ func (m *mediaSession) read(buf []byte, pkt *rtp.Packet) error {
 		return err
 	}
 	data := buf[:n]
-	if n < 12 || data[0]>>6 != 2 || (data[1]&0x7f >= 72 && data[1]&0x7f <= 76) {
+	if n < 8 || data[0]>>6 != 2 {
+		return errSkipPacket
+	}
+	if pt := data[1] & 0x7f; pt >= 72 && pt <= 76 {
+		return errRTCPPacket
+	}
+	if n < 12 {
 		return errSkipPacket
 	}
 	m.mu.Lock()

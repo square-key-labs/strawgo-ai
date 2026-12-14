@@ -298,6 +298,59 @@ func TestUserAggregator_TurnAnalyzerMetricsArePushed(t *testing.T) {
 	}
 }
 
+type blockingAnalyzer struct {
+	metricsAnalyzer
+	entered chan struct{}
+	release chan struct{}
+}
+
+func (a blockingAnalyzer) AnalyzeEndOfTurn() (turn.EndOfTurnState, *turn.TurnMetrics, error) {
+	a.entered <- struct{}{}
+	<-a.release
+	return turn.TurnComplete, nil, nil
+}
+
+func startBlockingAnalyzer(t *testing.T) (*LLMUserAggregator, *captureProc, blockingAnalyzer) {
+	a := blockingAnalyzer{entered: make(chan struct{}, 4), release: make(chan struct{})}
+	u, down, _ := startUserAggregator(t, llm.NewContext(), UserAggregatorParams{Strategies: turns.UserTurnStrategies{
+		StartStrategies: []user_start.UserTurnStartStrategy{user_start.NewVADUserTurnStartStrategy(true), user_start.NewTranscriptionUserTurnStartStrategy(true)},
+		StopStrategies:  []user_stop.UserTurnStopStrategy{user_stop.NewTurnAnalyzerUserTurnStopStrategy(a)},
+	}}, true)
+	return u, down, a
+}
+
+func TestUserAggregator_SlowTurnAnalyzerDoesNotDelayInterruption(t *testing.T) {
+	u, down, a := startBlockingAnalyzer(t)
+
+	_ = u.QueueFrame(frames.NewTranscriptionFrame("book a table", true), frames.Downstream)
+	<-a.entered
+	_ = u.QueueFrame(frames.NewInterruptionFrame(), frames.Downstream)
+	down.waitFor(t, "InterruptionFrame", time.Second)
+	if countNamed(down.get(), "LLMContextFrame") != 0 {
+		t.Fatal("turn ended before the analyzer answered")
+	}
+	close(a.release)
+	down.waitFor(t, "LLMContextFrame", time.Second)
+}
+
+func TestUserAggregator_TurnAnalyzerVerdictDroppedWhenUserResumes(t *testing.T) {
+	u, down, a := startBlockingAnalyzer(t)
+
+	_ = u.QueueFrame(frames.NewTranscriptionFrame("my number is", true), frames.Downstream)
+	<-a.entered
+	_ = u.QueueFrame(frames.NewUserStartedSpeakingFrame(), frames.Downstream)
+	down.waitFor(t, "UserStartedSpeakingFrame", time.Second)
+	close(a.release)
+	time.Sleep(50 * time.Millisecond)
+	if countNamed(down.get(), "LLMContextFrame") != 0 {
+		t.Fatal("verdict for the resumed turn ended it")
+	}
+	_ = u.QueueFrame(frames.NewTranscriptionFrame("five five five", true), frames.Downstream)
+	<-a.entered
+	_ = u.QueueFrame(frames.NewUserStoppedSpeakingFrame(), frames.Downstream)
+	down.waitFor(t, "LLMContextFrame", time.Second)
+}
+
 func sendPause(u *LLMUserAggregator, text string) {
 	_ = u.QueueFrame(frames.NewUserStartedSpeakingFrame(), frames.Downstream)
 	_ = u.QueueFrame(frames.NewVADUserStartedSpeakingFrame(0.2), frames.Downstream)

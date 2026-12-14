@@ -620,3 +620,30 @@ func TestEngineEndAndCancelForwardedByPassthrough(t *testing.T) {
 		t.Fatal("EndFrame or CancelFrame not forwarded")
 	}
 }
+
+func TestFrameQueueShrinksAfterBurst(t *testing.T) {
+	var q frameQueue
+	for i := 0; i < 2000; i++ {
+		q.push(queuedFrame{frame: frames.NewTextFrame("x")})
+	}
+	for i := 0; i < 1999; i++ {
+		q.pop()
+	}
+	if len(q.buf) <= 1024 {
+		t.Fatalf("shrunk while non-empty: cap %d", len(q.buf))
+	}
+	q.pop()
+	if len(q.buf) != 0 {
+		t.Fatalf("buf len after drain = %d", len(q.buf))
+	}
+	q.push(queuedFrame{frame: frames.NewTextFrame("y")})
+	if f, ok := q.pop(); !ok || f.frame.(*frames.TextFrame).Text != "y" {
+		t.Fatalf("pop after shrink = %v %v", f, ok)
+	}
+	for i := 0; i < 2000; i++ {
+		q.push(queuedFrame{frame: frames.NewTextFrame("x")})
+	}
+	if q.retain(func(queuedFrame) bool { return false }) != 2000 || len(q.buf) != 0 {
+		t.Fatalf("retain drop-all left buf len %d", len(q.buf))
+	}
+}

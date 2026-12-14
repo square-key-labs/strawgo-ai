@@ -90,9 +90,9 @@ func (s *Service) AddExtension(ext Extension) error {
 
 func (s *Service) attach(ext Extension) {
 	s.mu.Lock()
-	exts := append(slices.Clone(s.extensions), ext)
+	exts := append(slices.Clone(s.exts()), ext)
 	slices.SortStableFunc(exts, func(a, b Extension) int { return a.Order() - b.Order() })
-	s.extensions = exts
+	s.extensions.Store(&exts)
 	s.mu.Unlock()
 	if a, ok := ext.(Attacher); ok {
 		a.Attach(host{s: s, ext: ext})
@@ -101,19 +101,24 @@ func (s *Service) attach(ext Extension) {
 }
 
 func (s *Service) releaseExtensions() {
-	for _, ext := range s.Extensions() {
+	for _, ext := range s.exts() {
 		owners.CompareAndDelete(ext, s)
 	}
 }
 
 func (s *Service) Extensions() []Extension {
-	s.mu.RLock()
-	defer s.mu.RUnlock()
-	return slices.Clone(s.extensions)
+	return slices.Clone(s.exts())
+}
+
+func (s *Service) exts() []Extension {
+	if p := s.extensions.Load(); p != nil {
+		return *p
+	}
+	return nil
 }
 
 func (s *Service) outside(ext Extension) []Extension {
-	exts := s.Extensions()
+	exts := s.exts()
 	if i := slices.Index(exts, ext); i >= 0 {
 		return exts[i+1:]
 	}
@@ -121,7 +126,7 @@ func (s *Service) outside(ext Extension) []Extension {
 }
 
 func (s *Service) watch(frame frames.Frame, direction frames.FrameDirection) {
-	exts := s.Extensions()
+	exts := s.exts()
 	for i := len(exts) - 1; i >= 0; i-- {
 		if w, ok := exts[i].(FrameWatcher); ok {
 			w.ProcessFrame(frame, direction)
@@ -130,7 +135,7 @@ func (s *Service) watch(frame frames.Frame, direction frames.FrameDirection) {
 }
 
 func (s *Service) PushFrame(frame frames.Frame, direction frames.FrameDirection) error {
-	return s.pushThrough(frame, direction, s.Extensions())
+	return s.pushThrough(frame, direction, s.exts())
 }
 
 func (s *Service) BroadcastFrame(ctx context.Context, build func() frames.Frame) error {
@@ -218,8 +223,8 @@ func (s *Service) syncTools() []BuiltinTool {
 	for name, reg := range s.functions {
 		registered[name] = reg.options
 	}
-	exts := slices.Clone(s.extensions)
 	s.mu.RUnlock()
+	exts := s.exts()
 
 	var tools []BuiltinTool
 	handlers := make(map[string]registration)
@@ -246,7 +251,7 @@ func (s *Service) syncTools() []BuiltinTool {
 
 func (s *Service) instructions() []string {
 	var out []string
-	for _, ext := range s.Extensions() {
+	for _, ext := range s.exts() {
 		if i, ok := ext.(InstructionExtension); ok {
 			out = append(out, i.SystemInstruction())
 		}
@@ -255,7 +260,7 @@ func (s *Service) instructions() []string {
 }
 
 func (s *Service) observe(snapshot llm.Snapshot) {
-	for _, ext := range s.Extensions() {
+	for _, ext := range s.exts() {
 		if o, ok := ext.(RequestObserver); ok {
 			o.ObserveRequest(snapshot)
 		}

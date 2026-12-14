@@ -148,6 +148,9 @@ func (s *TelnyxFrameSerializer) SerializePlaybackAck(correlationID string) (Mess
 }
 
 func (s *TelnyxFrameSerializer) Deserialize(msg Message) (frames.Frame, error) {
+	if raw, ok := scanMediaPayload(msg.Data); ok {
+		return s.wire.decode(raw)
+	}
 	var m telnyxMessage
 	if err := json.Unmarshal(msg.Data, &m); err != nil {
 		return nil, fmt.Errorf("telnyx: %w", err)

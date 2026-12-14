@@ -60,13 +60,13 @@ defer ep.Close()
 
 | What | How |
 | --- | --- |
-| Hang up | push `EndFrame`; the BYE carries headers set with `Call.SetHangupHeaders` |
+| Hang up | push `EndFrame`; headers set with `Call.SetHangupHeaders` go on the BYE however the call ends (also the `rtp timeout` BYE) and on the 200 OK to the far end's BYE |
 | Far end hangs up | `ClientDisconnectedFrame`, then `CancelTaskFrame`; `Call.CloseReason()` is `remote hangup` |
 | Ringing call, decide later | `Config.ManualAnswer`, then `Call.Answer()` or `Call.Reject(status, reason, headers)` |
 | Blind transfer | `TransferCallFrame` (and the `callcontrol` tools); REFER carries `Call.SetTransferHeaders` headers |
 | Blind transfer, direct | `Call.Transfer(ctx, target, headers)` |
 | Attended transfer | `Call.AttendedTransfer(ctx, target, headers)`: dials the target, then REFERs the caller with `Replaces` |
-| No media | `Params.RTPTimeout` hangs up with reason `rtp timeout` |
+| No media | after `Params.RTPTimeout` (30 s by default, negative turns it off) with no RTP or RTCP received, the bot hangs up with reason `rtp timeout`. The clock starts at the answer and restarts when the media changes, so a call that never receives audio closes 30 s after the answer |
 | SIP INFO received | `Params.OnSIPInfo(call, sip.Info{ContentType, Body})` |
 | Encryption state | `Call.MediaEncrypted()` |
 | Media changed by re-INVITE (hold, resume, codec, encryption) | `Params.OnMediaChange(call, sip.MediaState{Codec, Encrypted, Held})`; current value from `Call.MediaState()` |

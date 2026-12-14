@@ -153,8 +153,8 @@ Built-in sources:
 | Source | Errors | Fatal? |
 | --- | --- | --- |
 | `llmservice.Service` | "generation failed" (stream error), "response refused" (refusal) | No |
-| STT base | "STT connect failed", "settings update failed", "transcription failed", "transcription backlog full"; provider errors through `Sink.Error` | No, except providers built on `reconnect.Session` once reconnection gives up |
-| TTS base | "TTS connect failed", "TTS request failed", "TTS stream failed", "settings update failed"; provider errors through `Sink.Error` | No, except providers built on `reconnect.Session` once reconnection gives up |
+| STT base | "STT connect failed", "settings update failed", "transcription failed", "transcription backlog full"; provider errors through `Sink.Error` | No, except providers built on `reconnect.Session` once reconnecting after dropped connections gives up. Four refused connections in a row give a non-fatal `configuration` error instead |
+| TTS base | "TTS connect failed", "TTS request failed", "TTS stream failed", "settings update failed"; provider errors through `Sink.Error` | No, except providers built on `reconnect.Session` once reconnecting after dropped connections gives up. Four refused connections in a row give a non-fatal `configuration` error instead |
 | `reconnect.Session` | "connection failed after N attempts", "connection dropped N times in a row" | Yes; each earlier failed attempt is reported as non-fatal. A handshake rejected with an HTTP status is a `*reconnect.HandshakeError`, so its category comes from the status. |
 | OpenAI Realtime, Gemini Live | "connection lost" | Yes |
 | WebRTC output | "webrtc output encoder" | Yes |

@@ -23,6 +23,7 @@ type UserIdleController struct {
 	mu             sync.Mutex
 	timeout        time.Duration
 	waitingTimeout time.Duration
+	onConnected    bool
 	waiting        bool
 	botSpeaking    bool
 	userTurn       bool
@@ -50,6 +51,12 @@ func (c *UserIdleController) SetUserWaiting(timeout time.Duration, onWaiting fun
 	defer c.mu.Unlock()
 	c.waitingTimeout = timeout
 	c.onWaiting = onWaiting
+}
+
+func (c *UserIdleController) SetIdleOnClientConnected(on bool) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.onConnected = on
 }
 
 func (c *UserIdleController) WaitingForUser() bool {
@@ -104,6 +111,11 @@ func (c *UserIdleController) ProcessFrame(frame frames.Frame) {
 			c.cancelLocked()
 		case c.quietLocked():
 			c.startWaitingLocked()
+		}
+	case *frames.ClientConnectedFrame:
+		if c.onConnected && c.quietLocked() {
+			c.quietSince = c.now()
+			c.startAfterBotTurnLocked()
 		}
 	case *frames.BotStoppedSpeakingFrame:
 		c.botSpeaking = false

@@ -53,7 +53,7 @@ func NewAudioConverterProcessor(config AudioConverterConfig) *AudioConverterProc
 func (p *AudioConverterProcessor) HandleFrame(ctx context.Context, frame frames.Frame, direction frames.FrameDirection) error {
 	switch f := frame.(type) {
 	case *frames.AudioFrame:
-		data, rate, err := p.convert(&p.inResampler, f.Data, f.SampleRate, f.Metadata())
+		data, rate, err := p.convert(&p.inResampler, f.Data, f.SampleRate, readMetadata(f))
 		if err != nil {
 			return p.PushError("audio conversion failed", err, false)
 		}
@@ -61,7 +61,7 @@ func (p *AudioConverterProcessor) HandleFrame(ctx context.Context, frame frames.
 		copyMetadata(out, f, p.outputCodec)
 		return p.PushFrame(out, direction)
 	case *frames.TTSAudioFrame:
-		data, rate, err := p.convert(&p.ttsResampler, f.Data, f.SampleRate, f.Metadata())
+		data, rate, err := p.convert(&p.ttsResampler, f.Data, f.SampleRate, readMetadata(f))
 		if err != nil {
 			return p.PushError("audio conversion failed", err, false)
 		}
@@ -75,11 +75,19 @@ func (p *AudioConverterProcessor) HandleFrame(ctx context.Context, frame frames.
 	return p.PushFrame(frame, direction)
 }
 
+func readMetadata(f frames.Frame) map[string]interface{} {
+	if h, ok := f.(interface{ HasMetadata() bool }); ok && !h.HasMetadata() {
+		return nil
+	}
+	return f.Metadata()
+}
+
 func copyMetadata(dst, src frames.Frame, codec string) {
-	for k, v := range src.Metadata() {
+	meta := readMetadata(src)
+	for k, v := range meta {
 		dst.SetMetadata(k, v)
 	}
-	if orig, ok := src.Metadata()["codec"]; ok {
+	if orig, ok := meta["codec"]; ok {
 		dst.SetMetadata("original_codec", orig)
 	}
 	dst.SetMetadata("codec", codec)

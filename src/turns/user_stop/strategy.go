@@ -15,6 +15,10 @@ type Scheduler interface {
 	NextDeadline() (time.Time, bool)
 }
 
+type Waker interface {
+	SetWake(wake func())
+}
+
 type TurnLifecycle interface {
 	HandleUserTurnStarted()
 	HandleUserTurnStopped()

@@ -497,6 +497,14 @@ func (c *Call) readRTP(out chan<- rtpPacket) {
 		if errors.Is(err, errSkipPacket) {
 			continue
 		}
+		if errors.Is(err, errRTCPPacket) {
+			select {
+			case out <- rtpPacket{}:
+			case <-c.done:
+				return
+			}
+			continue
+		}
 		if err != nil {
 			if errors.Is(err, net.ErrClosed) {
 				return
@@ -546,6 +554,9 @@ func (c *Call) playout(in <-chan rtpPacket) {
 			if rtpTimeout != nil {
 				rtpTimer.Reset(c.params.RTPTimeout)
 			}
+			if p.payload == nil {
+				continue
+			}
 			cs := c.codecs.Load()
 			if cs.hasDTMF && p.pt == cs.dtmf {
 				if k, ok := det.detect(p.ts, p.payload); ok {
@@ -569,7 +580,7 @@ func (c *Call) playout(in <-chan rtpPacket) {
 				continue
 			}
 			rtpTimeout = nil
-			c.log.Warn("call %s: no RTP for %v, closing", c.CallID(), c.params.RTPTimeout)
+			c.log.Warn("call %s: no audio for %v, closing", c.CallID(), c.params.RTPTimeout)
 			go func() { _ = c.hangup(RTPTimeoutReason) }()
 		case <-c.done:
 			return

@@ -12,6 +12,7 @@ import (
 	"strings"
 
 	"github.com/square-key-labs/strawgo-ai/src/frames"
+	"github.com/square-key-labs/strawgo-ai/src/services/httpclient"
 	"github.com/square-key-labs/strawgo-ai/src/services/tts"
 )
 
@@ -55,7 +56,7 @@ func NewFluxHTTPTTSService(config FluxHTTPTTSConfig) *FluxHTTPTTSService {
 	}
 	client := config.HTTPClient
 	if client == nil {
-		client = &http.Client{}
+		client = httpclient.Default()
 	}
 	settings := frames.TTSSettings{Model: voice, Voice: voice}
 	if config.Speed > 0 {

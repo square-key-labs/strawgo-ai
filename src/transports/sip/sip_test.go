@@ -439,15 +439,71 @@ func TestBlindTransferFrame(t *testing.T) {
 	}
 }
 
+func TestRTPTimeoutDefault(t *testing.T) {
+	if d := (Params{}).withDefaults().RTPTimeout; d != 30*time.Second {
+		t.Fatalf("default RTPTimeout = %v, want 30s", d)
+	}
+	if d := (Params{RTPTimeout: -1}).withDefaults().RTPTimeout; d > 0 {
+		t.Fatalf("negative RTPTimeout became %v", d)
+	}
+}
+
 func TestRTPTimeoutClosesCall(t *testing.T) {
-	ep, calls := startBot(t, Config{Params: Params{RTPTimeout: 300 * time.Millisecond}})
+	ep, calls := startBot(t, Config{Params: Params{RTPTimeout: 600 * time.Millisecond}})
 	p := newUDPPeer(t)
 	dialBot(t, p, ep, localCodecs)
 	b := nextCall(t, calls)
-	p.expect(sip.BYE)
+	if err := b.call.SetHangupHeaders(map[string]string{"X-RouteType": "queue"}); err != nil {
+		t.Fatal(err)
+	}
+	if h := p.expect(sip.BYE).GetHeader("X-RouteType"); h == nil || h.Value() != "queue" {
+		t.Fatalf("rtp timeout BYE X-RouteType = %v", h)
+	}
 	b.tap.waitFor(t, "ClientDisconnectedFrame", func(fs []frames.Frame) bool { return count[*frames.ClientDisconnectedFrame](fs) == 1 })
 	b.waitDone(t)
 	if r := b.call.CloseReason(); r != RTPTimeoutReason {
+		t.Fatalf("close reason %q", r)
+	}
+}
+
+func TestRTCPKeepsCallAlive(t *testing.T) {
+	ep, calls := startBot(t, Config{Params: Params{RTPTimeout: 300 * time.Millisecond}})
+	p := newUDPPeer(t)
+	pc := dialBot(t, p, ep, localCodecs)
+	b := nextCall(t, calls)
+	rtcp := make([]byte, 28)
+	rtcp[0], rtcp[1], rtcp[3] = 0x80, 200, 6
+	for i := 0; i < 8; i++ {
+		_, _ = pc.conn.WriteToUDP(rtcp, pc.remote)
+		time.Sleep(100 * time.Millisecond)
+	}
+	if r := b.call.CloseReason(); r != "" {
+		t.Fatalf("call closed while RTCP arrived: %q", r)
+	}
+	p.expect(sip.BYE)
+	b.waitDone(t)
+	if r := b.call.CloseReason(); r != RTPTimeoutReason {
+		t.Fatalf("close reason %q", r)
+	}
+}
+
+func TestRemoteByeReplyCarriesHangupHeaders(t *testing.T) {
+	ep, calls := startBot(t, Config{})
+	p := newUDPPeer(t)
+	pc := dialBot(t, p, ep, localCodecs)
+	b := nextCall(t, calls)
+	if err := b.call.SetHangupHeaders(map[string]string{"X-RouteValue": "billing"}); err != nil {
+		t.Fatal(err)
+	}
+	res := pc.request(sip.BYE)
+	if res.StatusCode != sip.StatusOK {
+		t.Fatalf("BYE answered %d", res.StatusCode)
+	}
+	if h := res.GetHeader("X-RouteValue"); h == nil || h.Value() != "billing" {
+		t.Fatalf("BYE reply X-RouteValue = %v", h)
+	}
+	b.waitDone(t)
+	if r := b.call.CloseReason(); r != RemoteHangup {
 		t.Fatalf("close reason %q", r)
 	}
 }
@@ -1173,4 +1229,29 @@ func TestCloseWhileAwaitingAck(t *testing.T) {
 	p.mu.Unlock()
 	_ = ep.Close()
 	p.expect(sip.BYE)
+}
+
+func TestPacerBufferKeepsOrderAcrossCompaction(t *testing.T) {
+	const chunk = 4
+	mem := make([]byte, 4*chunk)
+	p := &pacer{chunkBytes: chunk, buf: mem[:0], mem: mem}
+	var want, got []byte
+	next := byte(0)
+	for _, n := range []int{3, 40, 2, 9, 1, 13, 5, 0, 7} {
+		in := make([]byte, n)
+		for i := range in {
+			in[i] = next
+			next++
+		}
+		want = append(want, in...)
+		p.push(in)
+		for len(p.buf) >= chunk {
+			got = append(got, p.buf[:chunk]...)
+			p.consume()
+		}
+	}
+	got = append(got, p.buf...)
+	if !bytes.Equal(got, want) {
+		t.Fatalf("got %v\nwant %v", got, want)
+	}
 }

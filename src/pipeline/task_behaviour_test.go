@@ -308,6 +308,47 @@ func TestTaskCancelBeforeRun(t *testing.T) {
 	}
 }
 
+func TestTaskMetricsDefaultOn(t *testing.T) {
+	off := DefaultPipelineTaskConfig()
+	off.EnableMetrics, off.EnableUsageMetrics = false, false
+	for _, tc := range []struct {
+		name string
+		cfg  *PipelineTaskConfig
+		want bool
+	}{{"default", nil, true}, {"turned off", off, false}} {
+		t.Run(tc.name, func(t *testing.T) {
+			task := NewPipelineTaskWithConfig(NewPipeline([]processors.FrameProcessor{newProbe("p", nil)}), tc.cfg)
+			starts := make(chan *frames.StartFrame, 1)
+			task.OnFrameReachedDownstream(func(f frames.Frame) { starts <- f.(*frames.StartFrame) }, &frames.StartFrame{})
+			done := runTask(task, context.Background())
+			start := <-starts
+			mustQueue(t, task, frames.NewEndFrame())
+			awaitRun(t, done, waitLimit)
+			if start.EnableMetrics != tc.want || start.EnableUsageMetrics != tc.want {
+				t.Fatalf("metrics=%v usage=%v, want %v", start.EnableMetrics, start.EnableUsageMetrics, tc.want)
+			}
+		})
+	}
+}
+
+func TestTaskCancelFromOnStarted(t *testing.T) {
+	task := NewPipelineTask(NewPipeline([]processors.FrameProcessor{newProbe("p", nil)}))
+	sink := sinkRecorder(task)
+	finished := make(chan struct{})
+	task.OnStarted(task.Cancel)
+	task.OnFinished(func() { close(finished) })
+
+	awaitRun(t, runTask(task, context.Background()), waitLimit)
+	if countOf[*frames.CancelFrame](sink.snapshot(), frames.Downstream) != 1 {
+		t.Fatalf("CancelFrame should reach the sink, saw %s", describe(sink.snapshot()))
+	}
+	select {
+	case <-finished:
+	default:
+		t.Fatal("OnFinished was not called")
+	}
+}
+
 func TestTaskIdleTimeout(t *testing.T) {
 	t.Run("cancels", func(t *testing.T) {
 		cfg := DefaultPipelineTaskConfig()

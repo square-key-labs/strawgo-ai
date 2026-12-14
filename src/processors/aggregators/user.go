@@ -21,17 +21,18 @@ const (
 )
 
 type UserAggregatorParams struct {
-	Strategies          turns.UserTurnStrategies
-	UserTurnStopTimeout time.Duration
-	UserIdleTimeout     time.Duration
-	UserWaitingTimeout  time.Duration
-	OnUserTurnStarted   func()
-	OnUserTurnStopped   func(text string)
-	OnUserIdle          func()
-	OnUserWaiting       func(quietFor time.Duration)
-	OnUserMuteChanged   func(muted bool)
-	OnUserBackchannel   func(text string)
-	EmptyUserTurn       *turns.EmptyUserTurnConfig
+	Strategies                turns.UserTurnStrategies
+	UserTurnStopTimeout       time.Duration
+	UserIdleTimeout           time.Duration
+	UserWaitingTimeout        time.Duration
+	UserIdleOnClientConnected bool
+	OnUserTurnStarted         func()
+	OnUserTurnStopped         func(text string)
+	OnUserIdle                func()
+	OnUserWaiting             func(quietFor time.Duration)
+	OnUserMuteChanged         func(muted bool)
+	OnUserBackchannel         func(text string)
+	EmptyUserTurn             *turns.EmptyUserTurnConfig
 }
 
 type LLMUserAggregator struct {
@@ -94,6 +95,7 @@ func NewLLMUserAggregatorWithParams(c *llm.Context, params UserAggregatorParams)
 	u.idle.SetUserWaiting(params.UserWaitingTimeout, func(quietFor time.Duration) {
 		_ = u.QueueFrame(newSelfFrame(selfUserWaiting, 0, quietFor), frames.Downstream)
 	})
+	u.idle.SetIdleOnClientConnected(params.UserIdleOnClientConnected)
 	return u
 }
 

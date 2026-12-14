@@ -1233,3 +1233,65 @@ func TestEmphasisCloserStaysWithItsSentence(t *testing.T) {
 		}
 	}
 }
+
+func TestSentenceAggregationKeepsInWordMarks(t *testing.T) {
+	for text, want := range map[string][]string{
+		"Ո՞վ է նա։ Ի՜նչ գեղեցիկ է։": {"Ո՞վ է նա։", "Ի՜նչ գեղեցիկ է։"},
+		"ໃຊ້ໄຟລ໌ນີ້":                {"ໃຊ້ໄຟລ໌ນີ້"},
+	} {
+		runes := []rune(text)
+		for _, size := range []int{1, 3, len(runes)} {
+			var a sentenceAggregator
+			var got []string
+			for i := 0; i < len(runes); i += size {
+				a.add(string(runes[i:min(i+size, len(runes))]), func(s string) { got = append(got, strings.TrimSpace(s)) })
+			}
+			if rest := strings.TrimSpace(a.flush()); rest != "" {
+				got = append(got, rest)
+			}
+			if strings.Join(got, "|") != strings.Join(want, "|") {
+				t.Fatalf("%q in chunks of %d = %q", text, size, got)
+			}
+		}
+	}
+}
+
+func TestUnambiguousEnderSpeaksBeforeNextToken(t *testing.T) {
+	p := newFakeTTS()
+	r := newRig(t, NewStreaming("tts", p, Options{}), nil)
+	r.send(frames.NewLLMFullResponseStartFrame())
+	for _, d := range []string{"Sure", ",", " I", " can", " help", "!"} {
+		r.send(frames.NewLLMTextFrame(d))
+	}
+	r.dataBarrier(t)
+	if calls := p.speakCalls(); len(calls) != 1 || calls[0].text != "Sure, I can help!" {
+		t.Fatalf("speaks = %+v", calls)
+	}
+	for _, d := range []string{" Is it", " 3", "."} {
+		r.send(frames.NewLLMTextFrame(d))
+	}
+	r.dataBarrier(t)
+	if calls := p.speakCalls(); len(calls) != 1 {
+		t.Fatalf("period at buffer end spoke early: %+v", calls)
+	}
+}
+
+func TestUserAudioPassesActiveUtterance(t *testing.T) {
+	p := newFakeTTS()
+	p.hold = true
+	r := newRig(t, NewStreaming("tts", p, Options{}), nil)
+	r.send(frames.NewTTSSpeakFrame("Long answer."))
+	p.waitFlush(t)
+	in := frames.NewAudioFrame(make([]byte, 320), 16000, 1)
+	r.send(in)
+	r.down.waitFor(t, "user audio", atLeast[*frames.AudioFrame](1))
+	if n := len(ofType[*frames.TTSStoppedFrame](r.down.snapshot())); n != 0 {
+		t.Fatalf("user audio waited for utterance end (%d stopped)", n)
+	}
+	s := p.getSink(t)
+	s.Audio(p.speakCalls()[0].id, make([]byte, 320))
+	fs := r.down.waitFor(t, "tts audio", atLeast[*frames.TTSAudioFrame](1))
+	if n := len(ofType[*frames.AudioFrame](fs)); n != 1 {
+		t.Fatalf("tts audio matched the user audio path: %d AudioFrames", n)
+	}
+}

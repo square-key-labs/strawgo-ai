@@ -208,8 +208,11 @@ func (p *OutputProcessor) handleAudio(ctx context.Context, f *frames.TTSAudioFra
 }
 
 func (p *OutputProcessor) toPCM(f *frames.TTSAudioFrame) ([]byte, error) {
-	codec, _ := f.Metadata()["codec"].(string)
-	codec = audio.NormalizeCodec(codec)
+	codec := audio.CodecLinear16
+	if f.HasMetadata() {
+		c, _ := f.Metadata()["codec"].(string)
+		codec = audio.NormalizeCodec(c)
+	}
 	rate := f.SampleRate
 	if rate <= 0 {
 		rate = p.wireRate
@@ -285,6 +288,7 @@ type pacer struct {
 
 	chunkBytes int
 	buf        []byte
+	mem        []byte
 	bufCtx     context.Context
 	held       outItem
 	hasHeld    bool
@@ -327,7 +331,8 @@ func newPacer(out *OutputProcessor) (*pacer, error) {
 	p.chunkBytes = 2 * int(int64(rate)*int64(audioChunk)/int64(time.Second))
 	p.silence = make([]byte, p.chunkBytes)
 	p.fadeBytes = 2 * transports.FadeSamples(rate, p.params.InterruptionFade)
-	p.buf = make([]byte, 0, max(4*p.chunkBytes, p.fadeBytes+p.chunkBytes))
+	p.mem = make([]byte, max(4*p.chunkBytes, p.fadeBytes+p.chunkBytes))
+	p.buf = p.mem[:0]
 	if m := p.params.AudioOutMixer; m != nil {
 		if err := m.Start(rate); err != nil {
 			s.log.Warn("mixer start: %v", err)
@@ -400,7 +405,7 @@ func (p *pacer) progress(ctx context.Context) bool {
 		}
 		if len(p.buf) > 0 {
 			if r := len(p.buf) % p.chunkBytes; r != 0 {
-				p.buf = append(p.buf, p.silence[:p.chunkBytes-r]...)
+				p.push(p.silence[:p.chunkBytes-r])
 			}
 			return false
 		}
@@ -454,9 +459,29 @@ func (p *pacer) accept(it outItem) {
 		p.buf = p.buf[:0]
 	}
 	p.bufCtx = it.ctx
-	p.buf = append(p.buf, it.pcm...)
+	p.push(it.pcm)
 	if it.frame != nil {
 		_ = p.out.PushFrame(it.frame, frames.Downstream)
+	}
+}
+
+func (p *pacer) push(b []byte) {
+	if n := len(p.buf); n+len(b) > cap(p.buf) {
+		if head := cap(p.mem) - cap(p.buf); head >= n && n+len(b) <= cap(p.mem) {
+			p.buf = p.mem[:copy(p.mem, p.buf)]
+		} else {
+			p.buf = append(p.buf[:n:n], b...)
+			p.mem = p.buf[:cap(p.buf)]
+			return
+		}
+	}
+	p.buf = append(p.buf, b...)
+}
+
+func (p *pacer) consume() {
+	p.buf = p.buf[p.chunkBytes:]
+	if len(p.buf) == 0 {
+		p.buf = p.mem[:0]
 	}
 }
 
@@ -473,7 +498,7 @@ func (p *pacer) tick() {
 	}
 	if len(p.buf) >= p.chunkBytes {
 		p.write(p.buf[:p.chunkBytes])
-		p.buf = p.buf[:copy(p.buf, p.buf[p.chunkBytes:])]
+		p.consume()
 		p.onSpeech(now)
 		return
 	}
@@ -579,7 +604,7 @@ func (p *pacer) startFade() bool {
 				continue
 			}
 			if it.kind == itemAudio {
-				p.buf = append(p.buf, it.pcm[:min(len(it.pcm), p.fadeBytes-len(p.buf))]...)
+				p.push(it.pcm[:min(len(it.pcm), p.fadeBytes-len(p.buf))])
 			}
 			continue
 		default:
@@ -593,7 +618,7 @@ func (p *pacer) startFade() bool {
 	}
 	pcmpkg.FadeOut(p.buf)
 	if r := len(p.buf) % p.chunkBytes; r != 0 {
-		p.buf = append(p.buf, p.silence[:p.chunkBytes-r]...)
+		p.push(p.silence[:p.chunkBytes-r])
 	}
 	p.fading = true
 	return true

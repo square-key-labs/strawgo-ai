@@ -56,6 +56,7 @@ type STTConfig struct {
 	Model           string
 	Languages       []string
 	SampleRate      int
+	Encoding        string
 	Adaptation      map[string]any
 	DenoiserConfig  map[string]any
 	Features        map[string]bool
@@ -69,6 +70,7 @@ type STTService struct {
 	creds    *auth.Credentials
 	project  string
 	location string
+	encoding string
 	baseURL  string
 	client   *http.Client
 
@@ -86,7 +88,19 @@ func NewSTTService(config STTConfig) (*STTService, error) {
 	if model == "" {
 		model = DefaultSTTModel
 	}
-	s := &STTService{apiKey: config.APIKey, project: config.ProjectID, location: location, baseURL: config.BaseURL, client: config.HTTPClient}
+	encoding := config.Encoding
+	if encoding == "" {
+		encoding = "LINEAR16"
+	}
+	bytesPerSample, trailingSilence := 2, time.Duration(0)
+	switch encoding {
+	case "LINEAR16":
+	case "MULAW", "ALAW":
+		bytesPerSample, trailingSilence = 1, -1
+	default:
+		return nil, fmt.Errorf("google stt: unsupported audio encoding %q", encoding)
+	}
+	s := &STTService{apiKey: config.APIKey, project: config.ProjectID, location: location, encoding: encoding, baseURL: config.BaseURL, client: config.HTTPClient}
 	if s.client == nil {
 		s.client = &http.Client{Timeout: sttDefaultRecognizeDeadline}
 	}
@@ -135,11 +149,13 @@ func NewSTTService(config STTConfig) (*STTService, error) {
 	}
 	s.applied = frames.STTSettings{Model: model, Extra: extra}
 	s.Base = stt.NewSegmented("GoogleSTT", s, stt.Options{
-		Provider:   "google",
-		Settings:   s.applied,
-		SampleRate: config.SampleRate,
-		TTFSP99:    1570 * time.Millisecond,
-		MaxSegment: 55 * time.Second,
+		Provider:        "google",
+		Settings:        s.applied,
+		SampleRate:      config.SampleRate,
+		BytesPerSample:  bytesPerSample,
+		TrailingSilence: trailingSilence,
+		TTFSP99:         1570 * time.Millisecond,
+		MaxSegment:      55 * time.Second,
 	})
 	return s, nil
 }
@@ -198,7 +214,7 @@ func (s *STTService) request(wav []byte) ([]byte, []string, error) {
 	}
 	cfg := map[string]any{
 		"explicitDecodingConfig": map[string]any{
-			"encoding":          "LINEAR16",
+			"encoding":          s.encoding,
 			"sampleRateHertz":   s.SampleRate(),
 			"audioChannelCount": 1,
 		},

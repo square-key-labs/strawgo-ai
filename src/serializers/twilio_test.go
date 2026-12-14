@@ -672,3 +672,29 @@ func TestTelnyxTransferRefusedConnectionLeavesHangupArmed(t *testing.T) {
 		t.Fatal("hang-up was skipped after a transfer that never left")
 	}
 }
+
+func TestTwilioInboundMediaRawShapes(t *testing.T) {
+	s := twilioStarted(t, TwilioConfig{})
+	pcm := tonePCM(160, 8000, 440, 8000)
+	p := b64(mustEncode(t, pcm, audio.CodecMulaw))
+	escaped := strings.ReplaceAll(p, "/", `\/`)
+	for _, raw := range []string{
+		`{"event":"media","sequenceNumber":"4","media":{"track":"inbound","chunk":"2","payload":"` + p + `"},"streamSid":"MZ1"}`,
+		`{"event":"media","media":{"payload":"` + escaped + `"}}`,
+		`{ "event": "media", "media": { "payload": "` + p + `" } }`,
+		`{"streamSid":"MZ1","event":"media","media":{"payload":"` + p + `"}}`,
+	} {
+		f, err := s.Deserialize(Text(raw))
+		af := audioFrame(t, f, err)
+		if af.Metadata()["codec"] != audio.CodecLinear16 {
+			t.Fatalf("%s: codec = %v", raw, af.Metadata()["codec"])
+		}
+		assertClosePCM(t, af.Data, pcm, 300)
+	}
+	if f, err := s.Deserialize(Text(`{"event":"mediaX","media":{"payload":"` + p + `"}}`)); f != nil || err != nil {
+		t.Fatalf("unknown event = %v, %v", f, err)
+	}
+	if _, err := s.Deserialize(Text(`{"event":"media","media":{"payload":"!!!!"}}`)); err == nil {
+		t.Fatal("bad base64 accepted")
+	}
+}

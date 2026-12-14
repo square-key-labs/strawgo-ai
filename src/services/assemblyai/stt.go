@@ -3,6 +3,7 @@ package assemblyai
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"net/http"
 	"net/url"
 	"strconv"
@@ -205,6 +206,7 @@ type turnMessage struct {
 	TurnIsFormatted bool   `json:"turn_is_formatted"`
 	LanguageCode    string `json:"language_code"`
 	Error           string `json:"error"`
+	ErrorCode       *int   `json:"error_code"`
 }
 
 func (s *STTService) onMessage(sink stt.Sink, data []byte) {
@@ -233,10 +235,34 @@ func (s *STTService) onMessage(sink stt.Sink, data []byte) {
 			s.onEndOfTurn(msg.Transcript)
 		}
 	case "Error":
-		sink.Error(&providerError{msg.Error}, false)
+		sink.Error(&providerError{msg: msg.Error, code: msg.ErrorCode}, false)
 	}
 }
 
-type providerError struct{ msg string }
+var errorCodeCategories = map[int]frames.ErrorCategory{
+	1008: frames.ErrorCategoryAuthentication,
+	3006: frames.ErrorCategoryInvalidRequest,
+	3007: frames.ErrorCategoryInvalidRequest,
+	3009: frames.ErrorCategoryRateLimit,
+}
 
-func (e *providerError) Error() string { return "assemblyai: " + e.msg }
+type providerError struct {
+	msg  string
+	code *int
+}
+
+func (e *providerError) Error() string {
+	if e.code == nil {
+		return "assemblyai: " + e.msg
+	}
+	return fmt.Sprintf("assemblyai [%d]: %s", *e.code, e.msg)
+}
+
+func (e *providerError) ErrorCategory() frames.ErrorCategory {
+	if e.code != nil {
+		if c, ok := errorCodeCategories[*e.code]; ok {
+			return c
+		}
+	}
+	return frames.ErrorCategoryUnknown
+}

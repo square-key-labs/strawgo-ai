@@ -178,3 +178,37 @@ func TestUserIdleController(t *testing.T) {
 		})
 	}
 }
+
+func TestUserIdleOnClientConnected(t *testing.T) {
+	const idle = 10 * time.Second
+	connected := idleFrame(frames.NewClientConnectedFrame())
+	cases := []struct {
+		name  string
+		on    bool
+		steps []idleStep
+		want  int
+	}{
+		{"off by default", false, []idleStep{connected, elapse(idle)}, 0},
+		{"quiet user after connect is idle", true, []idleStep{connected, elapse(idle)}, 1},
+		{"bot speaking first cancels the wait", true, []idleStep{connected, idleFrame(frames.NewBotStartedSpeakingFrame()), elapse(idle)}, 0},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			clock := &fakeClock{now: time.Unix(0, 0)}
+			var fired int
+			c := NewUserIdleController(idle, func() { fired++ })
+			c.after, c.now = clock.after, clock.time
+			c.SetIdleOnClientConnected(tc.on)
+			for _, s := range tc.steps {
+				if s.frame != nil {
+					c.ProcessFrame(s.frame)
+				} else {
+					clock.advance(s.wait)
+				}
+			}
+			if fired != tc.want {
+				t.Fatalf("idle fired %d times, want %d", fired, tc.want)
+			}
+		})
+	}
+}

@@ -21,6 +21,7 @@ import (
 	"github.com/google/uuid"
 	"github.com/square-key-labs/strawgo-ai/src/frames"
 	"github.com/square-key-labs/strawgo-ai/src/llm"
+	"github.com/square-key-labs/strawgo-ai/src/logger"
 	"github.com/square-key-labs/strawgo-ai/src/services/llmservice"
 	"github.com/square-key-labs/strawgo-ai/src/services/openaicompat/httpretry"
 )
@@ -72,9 +73,7 @@ type ProviderConfig struct {
 }
 
 var thinkingDefaults = map[string]map[string]any{
-	"gemini-2.5-flash":                   {"thinkingBudget": 0},
 	"gemini-2.5-flash-lite":              {"thinkingBudget": 0},
-	"gemini-2.5-pro":                     {"thinkingBudget": 128},
 	"gemini-3-flash-preview":             {"thinkingLevel": "minimal"},
 	"gemini-3.1-flash-lite":              {"thinkingLevel": "minimal"},
 	"gemini-3.1-pro-preview":             {"thinkingLevel": "low"},
@@ -92,14 +91,44 @@ var thinkingDefaults = map[string]map[string]any{
 	"gemma-4-31b-it":                     {"thinkingLevel": "minimal"},
 }
 
+var reroutedModels = map[string]string{
+	"gemini-2.5-flash": "gemini-3.5-flash-lite",
+	"gemini-2.5-pro":   "gemini-3.8-flash",
+}
+
+var prefillSupported = []string{"gemini-2.", "gemini-3-", "gemini-3.1-", "gemini-pro-latest"}
+
 var modelVersionSuffix = regexp.MustCompile(`-\d{3}$`)
 
-func thinkingDefault(model string) map[string]any {
+func modelName(model string) string {
 	name := strings.ToLower(model)
 	if i := strings.LastIndex(name, "/"); i >= 0 {
 		name = name[i+1:]
 	}
-	return thinkingDefaults[modelVersionSuffix.ReplaceAllString(name, "")]
+	name = modelVersionSuffix.ReplaceAllString(name, "")
+	if served, ok := reroutedModels[name]; ok {
+		return served
+	}
+	return name
+}
+
+func thinkingDefault(model string) map[string]any {
+	return thinkingDefaults[modelName(model)]
+}
+
+func takesThinkingLevel(model string) bool {
+	name := modelName(model)
+	return strings.HasPrefix(name, "gemini-3") || strings.HasPrefix(name, "gemini-4") || strings.HasPrefix(name, "gemma-4")
+}
+
+func needsTrailingUser(model string) bool {
+	name := modelName(model)
+	for _, p := range prefillSupported {
+		if strings.HasPrefix(name, p) {
+			return false
+		}
+	}
+	return true
 }
 
 type Provider struct {
@@ -115,7 +144,10 @@ func NewProvider(cfg ProviderConfig) *Provider {
 		cfg.Name = "Gemini"
 	}
 	if cfg.HTTPClient == nil {
-		cfg.HTTPClient = NewHTTPClient()
+		cfg.HTTPClient = defaultHTTPClient
+	}
+	if cfg.Thinking != nil && cfg.Thinking.Budget != nil && takesThinkingLevel(cfg.Model) {
+		logger.Warn("[%s] thinking budget is the pre-Gemini 3 thinking control, and %s may ignore it or reject the request outright. Use a thinking level instead.", cfg.Name, cfg.Model)
 	}
 	return &Provider{cfg: cfg, sigs: make(map[string]string)}
 }
@@ -160,6 +192,8 @@ func SettingsFrom(model, system string, temperature float64, maxTokens int) llm.
 	}
 	return s
 }
+
+var defaultHTTPClient = NewHTTPClient()
 
 func NewHTTPClient() *http.Client {
 	t := http.DefaultTransport.(*http.Transport).Clone()
@@ -509,6 +543,9 @@ func (p *Provider) signature(id string) string {
 
 func (p *Provider) BuildRequest(snapshot llm.Snapshot, settings llm.Settings) map[string]any {
 	system, contents := p.ConvertMessages(snapshot.Messages, settings.SystemInstruction)
+	if n := len(contents); n > 0 && contents[n-1].Role == "model" && needsTrailingUser(settings.Model) {
+		contents = append(contents, Content{Role: "user", Parts: []wirePart{{Text: "."}}})
+	}
 	body := map[string]any{"contents": contents}
 	if system != "" {
 		body["systemInstruction"] = map[string]any{"parts": []map[string]any{{"text": system}}}

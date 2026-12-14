@@ -18,6 +18,8 @@ import (
 
 	"github.com/gorilla/websocket"
 	"github.com/square-key-labs/strawgo-ai/src/frames"
+	"github.com/square-key-labs/strawgo-ai/src/logger"
+	"github.com/square-key-labs/strawgo-ai/src/services/httpclient"
 	"github.com/square-key-labs/strawgo-ai/src/services/reconnect"
 	"github.com/square-key-labs/strawgo-ai/src/services/tts"
 )
@@ -25,8 +27,8 @@ import (
 const (
 	DefaultTTSURL      = "wss://api.sarvam.ai/text-to-speech/ws"
 	DefaultTTSHTTPURL  = "https://api.sarvam.ai"
-	DefaultTTSModel    = "bulbul:v3"
-	DefaultTTSVoice    = "shubh"
+	DefaultTTSModel    = "bulbul:v4-flash"
+	DefaultTTSVoice    = "shubh_en_narration_gentle"
 	DefaultTTSLanguage = "en-IN"
 )
 
@@ -45,6 +47,16 @@ var ttsModels = map[string]ttsModelConfig{
 	"bulbul:v3-beta":  {pitch: true, loudness: true, temperature: true, speaker: "shubh"},
 	"bulbul:v3":       {pitch: true, loudness: true, temperature: true, speaker: "shubh"},
 	"bulbul:v4-flash": {pitch: true, loudness: true, temperature: true, speaker: "shubh_en_narration_gentle"},
+}
+
+var ttsV3Speakers = map[string]bool{
+	"aditya": true, "ritu": true, "priya": true, "neha": true, "rahul": true, "pooja": true,
+	"rohan": true, "simran": true, "kavya": true, "amit": true, "dev": true, "ishita": true,
+	"shreya": true, "ratan": true, "varun": true, "manan": true, "sumit": true, "roopa": true,
+	"kabir": true, "aayan": true, "shubh": true, "ashutosh": true, "advait": true, "anand": true,
+	"tanya": true, "tarun": true, "sunny": true, "mani": true, "gokul": true, "vijay": true,
+	"shruti": true, "suhani": true, "mohit": true, "kavitha": true, "rehan": true, "soham": true,
+	"rupali": true, "amelia": true, "sophia": true,
 }
 
 var ttsLanguages = map[string]string{
@@ -80,6 +92,10 @@ func ttsSettings(config TTSConfig) frames.TTSSettings {
 	settings := frames.TTSSettings{Model: config.Model, Voice: config.VoiceID, Language: config.Language}
 	if settings.Model == "" {
 		settings.Model = DefaultTTSModel
+		if ttsV3Speakers[settings.Voice] {
+			logger.Warn("[SarvamTTS] voice %q is a bulbul:v3 voice and no model was set, so using bulbul:v3 rather than the default bulbul:v4-flash, which refuses it; set Model \"bulbul:v3\" to silence this warning", settings.Voice)
+			settings.Model = "bulbul:v3"
+		}
 	}
 	if settings.Voice == "" {
 		settings.Voice = ttsModels[settings.Model].speaker
@@ -394,7 +410,7 @@ func NewHTTPTTSService(config TTSConfig) *HTTPTTSService {
 	}
 	client := config.HTTPClient
 	if client == nil {
-		client = &http.Client{}
+		client = httpclient.Default()
 	}
 	s := &HTTPTTSService{apiKey: config.APIKey, baseURL: baseURL, client: client}
 	s.Base = tts.NewHTTP("SarvamHTTPTTS", s, tts.Options{Settings: ttsSettings(config), SampleRate: config.SampleRate})

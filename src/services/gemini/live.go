@@ -312,9 +312,9 @@ func (s *LiveService) modelVersion() (major, minor int, ok bool) {
 	return major, minor, true
 }
 
-func (s *LiveService) isGemini3() bool {
+func (s *LiveService) usesGemini3Protocol() bool {
 	major, _, ok := s.modelVersion()
-	return ok && major == 3
+	return ok && major >= 3
 }
 
 func (s *LiveService) declaresBlockingTools() bool {
@@ -359,7 +359,7 @@ func (s *LiveService) sendTurn(turns []Content, complete bool) {
 		content["turns"] = turns
 	}
 	s.send(map[string]any{"clientContent": content})
-	if complete && s.isGemini3() {
+	if complete && s.usesGemini3Protocol() {
 		s.send(map[string]any{"realtimeInput": map[string]any{"text": " "}})
 	}
 }
@@ -382,8 +382,8 @@ func (s *LiveService) audioPrefix(f *frames.AudioFrame) string {
 		rate = DefaultLiveInputSampleRate
 	}
 	codec := "linear16"
-	if meta := f.Metadata(); meta != nil {
-		if raw, ok := meta["codec"].(string); ok {
+	if f.HasMetadata() {
+		if raw, ok := f.Metadata()["codec"].(string); ok {
 			switch strings.ToLower(strings.TrimSpace(raw)) {
 			case "mulaw", "ulaw", "pcmu":
 				codec = "mulaw"

@@ -209,6 +209,10 @@ func TestResponsesReasoningDefaults(t *testing.T) {
 	}{
 		{"gpt-6.2-astra", LLMConfig{}, llm.Settings{Model: "gpt-6.2-astra"}, map[string]any{"effort": "low"}},
 		{"dated gpt-6.2-sol", LLMConfig{}, llm.Settings{Model: "gpt-6.2-sol-2026-11-01"}, map[string]any{"effort": "low"}},
+		{"gpt-6-astra-healthcare", LLMConfig{}, llm.Settings{Model: "gpt-6-astra-healthcare"}, map[string]any{"effort": "low"}},
+		{"gpt-6.1-sol-healthcare", LLMConfig{}, llm.Settings{Model: "gpt-6.1-sol-healthcare"}, map[string]any{"effort": "low"}},
+		{"gpt-6.2-astra-healthcare", LLMConfig{}, llm.Settings{Model: "gpt-6.2-astra-healthcare"}, map[string]any{"effort": "low"}},
+		{"gpt-6.2-sol-healthcare", LLMConfig{}, llm.Settings{Model: "gpt-6.2-sol-healthcare"}, map[string]any{"effort": "low"}},
 		{"gpt-5.4", LLMConfig{}, llm.Settings{Model: "gpt-5.4"}, map[string]any{"effort": "none"}},
 		{"unlisted", LLMConfig{}, llm.Settings{Model: "gpt-4.1"}, nil},
 		{"explicit reasoning wins", LLMConfig{}, llm.Settings{Model: "gpt-6.2-sol", Extra: map[string]any{"reasoning": map[string]any{"effort": "high"}}}, map[string]any{"effort": "high"}},

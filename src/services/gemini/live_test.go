@@ -403,6 +403,18 @@ func TestLiveServiceConnectURLAndHeaders(t *testing.T) {
 	}
 }
 
+func TestLiveServiceGemini4ContextTriggersInference(t *testing.T) {
+	h := newLiveHarness(t, LiveConfig{APIKey: "g4-key", Model: "gemini-4-live"})
+	defer h.close()
+	if err := h.service.HandleFrame(context.Background(), frames.NewLLMContextFrame(llm.NewContext(llm.User("hello"))), frames.Downstream); err != nil {
+		t.Fatal(err)
+	}
+	msg, ok := h.server.waitMessage(2*time.Second, hasKey("realtimeInput"))
+	if !ok || mustMap(t, msg["realtimeInput"], "realtimeInput")["text"] != " " {
+		t.Fatalf("Gemini 4 must follow turnComplete with a realtime text input, got %v", msg)
+	}
+}
+
 func TestLiveServiceGemini3ContextTriggersInference(t *testing.T) {
 	h := newLiveHarness(t, LiveConfig{APIKey: "g3-key"})
 	defer h.close()

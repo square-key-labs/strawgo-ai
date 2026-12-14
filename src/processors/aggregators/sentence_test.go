@@ -162,3 +162,28 @@ func TestTextAggregationMode_SentenceMultipleSentences(t *testing.T) {
 		t.Errorf("Expected buffer to contain 'Third' (with or without leading space), got %q", buffered)
 	}
 }
+
+func TestExtractSentencesIncremental(t *testing.T) {
+	toks := []string{"Dr", ". Smith paid $29", ".9", "5 today", ". Next", "? 你好", "。", "tail"}
+	var got []string
+	buf := ""
+	for _, tk := range toks {
+		start := len(buf)
+		buf += tk
+		s, rest := extractSentences(buf, start)
+		got = append(got, s...)
+		buf = rest
+	}
+	want := []string{"Dr. Smith paid $29.95 today.", " Next?", " 你好。"}
+	if len(got) != len(want) {
+		t.Fatalf("got %q, want %q", got, want)
+	}
+	for i := range want {
+		if got[i] != want[i] {
+			t.Fatalf("got %q, want %q", got, want)
+		}
+	}
+	if buf != "tail" {
+		t.Fatalf("remainder %q", buf)
+	}
+}

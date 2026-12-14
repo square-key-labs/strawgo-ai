@@ -69,3 +69,23 @@ func TestStructuredOutputConfig(t *testing.T) {
 		t.Fatalf("schema-less JSON mode must be rejected, got %v", err)
 	}
 }
+
+func TestServiceTier(t *testing.T) {
+	snap := llm.NewContext(llm.User("hi")).Snapshot()
+	input, err := NewProviderWithClient(nil, LLMConfig{}).buildInput(snap, llm.Settings{})
+	if err != nil || input.ServiceTier != nil {
+		t.Fatalf("service tier without a setting = %+v err = %v", input.ServiceTier, err)
+	}
+	p := NewProviderWithClient(nil, LLMConfig{ServiceTier: "flex"})
+	input, err = p.buildInput(snap, llm.Settings{})
+	if err != nil || input.ServiceTier == nil || input.ServiceTier.Type != types.ServiceTierTypeFlex {
+		t.Fatalf("service tier = %+v err = %v", input.ServiceTier, err)
+	}
+	input, err = p.buildInput(snap, llm.Settings{Extra: map[string]any{ExtraServiceTier: "priority"}})
+	if err != nil || input.ServiceTier == nil || input.ServiceTier.Type != types.ServiceTierTypePriority {
+		t.Fatalf("service tier from settings = %+v err = %v", input.ServiceTier, err)
+	}
+	if input.AdditionalModelRequestFields != nil {
+		t.Fatalf("service_tier leaked into additional model request fields")
+	}
+}

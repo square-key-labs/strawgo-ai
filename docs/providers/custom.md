@@ -310,7 +310,7 @@ Two optional interfaces are picked up automatically:
 - `stt.Finalizer` (`Finalize()`): called when the user stops speaking. Ask the vendor to flush a final result.
 - `stt.SettingsApplier` (`ApplySettings(frames.STTSettings) error`): called with the merged settings after an update. Most providers reconnect here.
 
-`reconnect.New` (`src/services/reconnect`) gives you the websocket session most streaming providers use: one writer goroutine, a bounded send queue (512 messages by default), keepalive, reconnect with exponential backoff (250 ms to 10 s, 10 attempts by default), and a graceful close message. `SendDroppable` lets old audio be evicted when the queue is full; `Send` never drops.
+`reconnect.New` (`src/services/reconnect`) gives you the websocket session most streaming providers use: one writer goroutine, a bounded send queue (512 messages by default), keepalive, reconnect with exponential backoff after a dropped connection (250 ms to 10 s, 10 attempts by default), a refused connection retried at once and then twice more 4 s apart (longer if `Retry-After` asks, up to 30 s) before it gives up with a non-fatal `configuration` error that marks the service unusable, and a graceful close message. `SendDroppable` lets old audio be evicted when the queue is full; `Send` never drops.
 
 ```go
 package main

@@ -1,6 +1,7 @@
 package gemini
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"io"
@@ -237,7 +238,9 @@ func TestGeminiThinkingDefaults(t *testing.T) {
 		{"gemini 4 hydrogen by resource path", ProviderConfig{}, "publishers/google/models/gemini-4-hydrogen", level("low")},
 		{"gemini 4 neon", ProviderConfig{}, "gemini-4-neon", level("low")},
 		{"gemini 4 argon", ProviderConfig{}, "gemini-4-argon", level("low")},
-		{"versioned 2.5 flash", ProviderConfig{}, "gemini-2.5-flash-001", map[string]any{"thinkingBudget": float64(0)}},
+		{"versioned 2.5 flash-lite", ProviderConfig{}, "gemini-2.5-flash-lite-001", map[string]any{"thinkingBudget": float64(0)}},
+		{"2.5 flash served as 3.5 flash-lite", ProviderConfig{}, "gemini-2.5-flash-001", level("minimal")},
+		{"2.5 pro served as 3.8 flash", ProviderConfig{}, "models/gemini-2.5-pro", level("low")},
 		{"3.6 flash", ProviderConfig{}, "gemini-3.6-flash", level("minimal")},
 		{"unlisted model", ProviderConfig{}, "gemini-flash-latest", nil},
 		{"explicit setting wins", ProviderConfig{Thinking: &Thinking{Level: "high"}}, "gemini-4-carbon", level("high")},
@@ -256,5 +259,36 @@ func TestGeminiThinkingDefaults(t *testing.T) {
 				t.Fatalf("thinkingConfig = %v, want %v", got, tc.want)
 			}
 		})
+	}
+}
+
+func TestGeminiTrailingUserMessage(t *testing.T) {
+	for _, tc := range []struct {
+		model  string
+		inject bool
+	}{
+		{"gemini-2.5-flash", true},
+		{"gemini-2.5-pro-001", true},
+		{"gemini-3.6-flash", true},
+		{"gemini-2.5-flash-lite", false},
+		{"gemini-3.1-pro-preview", false},
+	} {
+		t.Run(tc.model, func(t *testing.T) {
+			p := NewProvider(ProviderConfig{})
+			contents, _ := p.BuildRequest(llm.NewContext(llm.User("hi"), llm.Assistant("hello")).Snapshot(), llm.Settings{Model: tc.model})["contents"].([]Content)
+			last := contents[len(contents)-1]
+			if injected := last.Role == "user" && last.Parts[0].Text == "."; injected != tc.inject || len(contents) != 2+map[bool]int{true: 1}[tc.inject] {
+				t.Fatalf("contents = %+v", contents)
+			}
+		})
+	}
+}
+
+func TestGeminiRunInferenceSkipsThoughts(t *testing.T) {
+	srv, _, _ := newGeminiSSEServer(t, `{"candidates":[{"content":{"parts":[{"text":"pondering","thought":true},{"text":"answer"},{"text":" text"}]},"finishReason":"STOP"}]}`)
+	svc := NewLLMService(LLMConfig{APIKey: "k", Model: "gemini-3.6-flash", BaseURL: srv.URL, Thinking: &Thinking{IncludeThoughts: true}})
+	got, err := svc.RunInference(context.Background(), llm.NewContext(llm.User("x")).Snapshot(), llm.Settings{})
+	if err != nil || got != "answer text" {
+		t.Fatalf("got %q, err %v", got, err)
 	}
 }

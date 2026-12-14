@@ -65,7 +65,7 @@ type Service struct {
 	functions    map[string]registration
 	catchAll     *registration
 	ttfbReported bool
-	extensions   []Extension
+	extensions   atomic.Pointer[[]Extension]
 	extTools     map[string]registration
 	builtins     *builtins
 	builtinsOnce sync.Once
@@ -390,7 +390,7 @@ func (s *Service) generate(ctx context.Context, gen *generation, c *llm.Context)
 		return nil
 	}
 	if len(calls) > 0 && !s.withdrawSpeculation("it wants a tool call") {
-		if calls = filterCalls(calls, s.Extensions()); len(calls) > 0 {
+		if calls = filterCalls(calls, s.exts()); len(calls) > 0 {
 			s.dispatchCalls(c, calls)
 		}
 	}

@@ -68,7 +68,11 @@ func TestSarvamLLMDefaults(t *testing.T) {
 }
 
 func TestSarvamLLMRequestShape(t *testing.T) {
-	req := sendOnce(t, LLMConfig{APIKey: "sk"}, nil)
+	maxTokens := 64
+	req := sendOnce(t, LLMConfig{APIKey: "sk", Settings: llm.Settings{MaxTokens: &maxTokens}}, nil)
+	if req.body["max_tokens"] != float64(64) {
+		t.Fatalf("max_tokens = %v", req.body["max_tokens"])
+	}
 	if req.path != "/v2/chat/completions" || req.headers.Get("Authorization") != "Bearer sk" || req.headers.Get("api-subscription-key") != "sk" {
 		t.Fatalf("path=%q headers=%v", req.path, req.headers)
 	}
@@ -87,6 +91,10 @@ func TestSarvamLLMReasoningDefaults(t *testing.T) {
 		{"gemma4 turns reasoning off", LLMConfig{Model: "gemma4"}, nil, "none"},
 		{"deepseekv4.1-flash turns reasoning off", LLMConfig{Model: "deepseekv4.1-flash"}, nil, "none"},
 		{"glm5.3 gets its lowest", LLMConfig{Model: "glm5.3"}, nil, "low"},
+		{"glm5.3-flash gets its lowest", LLMConfig{Model: "glm5.3-flash"}, nil, "low"},
+		{"deepseekv4.1-flash-1017 turns reasoning off", LLMConfig{Model: "deepseekv4.1-flash-1017"}, nil, "none"},
+		{"deepseekv4.1-flash-1017-interactive turns reasoning off", LLMConfig{Model: "deepseekv4.1-flash-1017-interactive"}, nil, "none"},
+		{"qwen38-27b turns reasoning off", LLMConfig{Model: "qwen38-27b"}, nil, "none"},
 		{"sarvam-105b keeps the vendor default", LLMConfig{Model: "sarvam-105b"}, nil, nil},
 		{"explicit effort wins", LLMConfig{Model: "glm5.3"}, map[string]any{"reasoning_effort": "max"}, "max"},
 		{"explicit none on sarvam-105b", LLMConfig{Model: "sarvam-105b"}, map[string]any{"reasoning_effort": "none"}, "none"},

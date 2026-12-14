@@ -563,12 +563,27 @@ func (e *Endpoint) onBye(req *sip.Request, tx sip.ServerTransaction) {
 		return
 	}
 	c.setReason(RemoteHangup)
+	c.mu.Lock()
+	reply := byeReply{ServerTransaction: tx, headers: c.hangupHeaders}
+	c.mu.Unlock()
 	if c.server != nil {
-		_ = c.server.ReadBye(req, tx)
+		_ = c.server.ReadBye(req, reply)
 	} else {
-		_ = c.client.ReadBye(req, tx)
+		_ = c.client.ReadBye(req, reply)
 	}
 	c.end(RemoteHangup)
+}
+
+type byeReply struct {
+	sip.ServerTransaction
+	headers []sip.Header
+}
+
+func (t byeReply) Respond(res *sip.Response) error {
+	for _, h := range t.headers {
+		res.AppendHeader(sip.HeaderClone(h))
+	}
+	return t.ServerTransaction.Respond(res)
 }
 
 func (e *Endpoint) onInfo(req *sip.Request, tx sip.ServerTransaction) {

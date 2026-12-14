@@ -22,6 +22,7 @@ var LLMModels = []string{
 	"gemma4",
 	"glm5.3",
 	"glm5.3-flash",
+	"qwen38-27b",
 	"sarvam-105b",
 	"sarvam-105b-conversations",
 }
@@ -29,9 +30,13 @@ var LLMModels = []string{
 var v1Models = []string{"sarvam-105b-conversations"}
 
 var reasoningDefaults = map[string]string{
-	"deepseekv4.1-flash": "none",
-	"gemma4":             "none",
-	"glm5.3":             "low",
+	"deepseekv4.1-flash":                  "none",
+	"deepseekv4.1-flash-1017":             "none",
+	"deepseekv4.1-flash-1017-interactive": "none",
+	"gemma4":                              "none",
+	"glm5.3":                              "low",
+	"glm5.3-flash":                        "low",
+	"qwen38-27b":                          "none",
 }
 
 type LLMConfig = openaicompat.ServiceConfig

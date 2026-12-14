@@ -134,3 +134,22 @@ func TestTTSErrorReportedOnceAndEndsTurnAtOnce(t *testing.T) {
 		t.Fatalf("errors = %d", n)
 	}
 }
+
+func TestTTSDefaultModelFollowsVoice(t *testing.T) {
+	cases := []struct {
+		config       TTSConfig
+		model, voice string
+	}{
+		{TTSConfig{}, "bulbul:v4-flash", "shubh_en_narration_gentle"},
+		{TTSConfig{VoiceID: "priya"}, "bulbul:v3", "priya"},
+		{TTSConfig{VoiceID: "rupali"}, "bulbul:v3", "rupali"},
+		{TTSConfig{Model: "bulbul:v4-flash", VoiceID: "priya"}, "bulbul:v4-flash", "priya"},
+		{TTSConfig{Model: "bulbul:v3"}, "bulbul:v3", "shubh"},
+	}
+	for _, c := range cases {
+		got := ttsSettings(c.config)
+		if got.Model != c.model || got.Voice != c.voice {
+			t.Fatalf("%+v: got %s/%s, want %s/%s", c.config, got.Model, got.Voice, c.model, c.voice)
+		}
+	}
+}

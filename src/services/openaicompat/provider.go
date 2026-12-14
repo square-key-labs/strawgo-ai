@@ -9,33 +9,20 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"net"
 	"net/http"
 	"net/url"
 	"sort"
 	"strings"
-	"time"
 
 	"github.com/square-key-labs/strawgo-ai/src/frames"
 	"github.com/square-key-labs/strawgo-ai/src/llm"
+	"github.com/square-key-labs/strawgo-ai/src/services/httpclient"
 	"github.com/square-key-labs/strawgo-ai/src/services/openaicompat/httpretry"
 )
 
 type RetryPolicy = httpretry.Policy
 
-var sharedClient = &http.Client{Transport: &http.Transport{
-	Proxy:                 http.ProxyFromEnvironment,
-	DialContext:           (&net.Dialer{Timeout: 10 * time.Second, KeepAlive: 30 * time.Second}).DialContext,
-	ForceAttemptHTTP2:     true,
-	MaxIdleConns:          256,
-	MaxIdleConnsPerHost:   32,
-	IdleConnTimeout:       90 * time.Second,
-	TLSHandshakeTimeout:   10 * time.Second,
-	ResponseHeaderTimeout: 90 * time.Second,
-	ExpectContinueTimeout: time.Second,
-}}
-
-func DefaultHTTPClient() *http.Client { return sharedClient }
+func DefaultHTTPClient() *http.Client { return httpclient.Default() }
 
 type Config struct {
 	Name       string
@@ -159,7 +146,7 @@ func New(cfg Config, opts ...Option) *Provider {
 		p.name = "OpenAICompatible"
 	}
 	if p.client == nil {
-		p.client = sharedClient
+		p.client = httpclient.Default()
 	}
 	for k, v := range cfg.Headers {
 		p.headers.Set(k, v)

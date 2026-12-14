@@ -34,7 +34,7 @@ var (
 
 var languages = map[string]string{
 	"ar": "ara", "de": "ger", "en": "eng", "es": "spa", "fr": "fra",
-	"hi": "hin", "it": "ita", "ja": "jpn", "pt": "por",
+	"hi": "hin", "it": "ita", "ja": "jpn", "nl": "nld", "pt": "por",
 }
 
 func Language(code string) string {

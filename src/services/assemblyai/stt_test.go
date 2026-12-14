@@ -315,3 +315,37 @@ func TestAssemblyAI_ShortTailStaysBufferedAndIsPaddedOnDisconnect(t *testing.T) 
 		t.Fatalf("tail on disconnect = %v, want one 640-byte chunk", b)
 	}
 }
+
+func TestAssemblyAI_ErrorMessageIsCategorizedByCode(t *testing.T) {
+	fake := &fakeAssembly{onBinary: func(conn *websocket.Conn, n int) {
+		if n == 1 {
+			_ = conn.WriteMessage(websocket.TextMessage, []byte(`{"type":"Error","error_code":3009,"error":"Too many concurrent sessions"}`))
+		}
+	}}
+	url := fake.serve(t)
+	s := NewSTTService(STTConfig{APIKey: "k", SampleRate: 16000, BaseURL: url})
+	ctx, cancel := context.WithCancel(context.Background())
+	up := newCollector("up")
+	up.Link(s)
+	_ = up.Start(ctx)
+	_ = s.Start(ctx)
+	t.Cleanup(func() { _ = s.Stop(); _ = up.Stop(); cancel() })
+	_ = s.QueueFrame(frames.NewStartFrame(), frames.Downstream)
+	_ = s.QueueFrame(frames.NewAudioFrame(make([]byte, 1600), 16000, 1), frames.Downstream)
+	var got *frames.ErrorFrame
+	waitFor(t, "error frame", func() bool {
+		for _, f := range up.frames() {
+			if ef, ok := f.(*frames.ErrorFrame); ok {
+				got = ef
+				return true
+			}
+		}
+		return false
+	})
+	if got.Category != frames.ErrorCategoryRateLimit || got.Fatal {
+		t.Fatalf("category = %q fatal = %v, want rate_limit non-fatal", got.Category, got.Fatal)
+	}
+	if !strings.Contains(got.Error.Error(), "[3009]: Too many concurrent sessions") {
+		t.Fatalf("error = %v", got.Error)
+	}
+}

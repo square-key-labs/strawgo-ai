@@ -12,6 +12,7 @@ const (
 	DefaultHangupTimeout   = 10 * time.Second
 	DefaultTransferTimeout = 30 * time.Second
 	DefaultRegisterExpiry  = 300 * time.Second
+	DefaultRTPTimeout      = 30 * time.Second
 
 	RTPTimeoutReason  = "rtp timeout"
 	TransferredReason = "transferred"
@@ -65,6 +66,7 @@ func (p Params) withDefaults() Params {
 	def(&p.BotStopTimeout, transports.DefaultBotStopTimeout)
 	def(&p.HangupTimeout, DefaultHangupTimeout)
 	def(&p.TransferTimeout, DefaultTransferTimeout)
+	def(&p.RTPTimeout, DefaultRTPTimeout)
 	if p.JitterBufferMax < p.JitterBufferMin {
 		p.JitterBufferMax = p.JitterBufferMin
 	}

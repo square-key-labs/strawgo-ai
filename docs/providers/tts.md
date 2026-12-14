@@ -310,7 +310,7 @@ func newDeepgramFluxHTTP() *deepgram.FluxHTTPTTSService {
 | `APIKey` | `string` | none | |
 | `VoiceID` | `string` | none | |
 | `Model` | `string` | none | Set it; there is no default in this constructor. |
-| `OutputFormat` | `string` | `pcm_{SampleRate}` | `ulaw_*`, `alaw_*`, `mp3_*`, `opus_*` and `pcm_*` set the codec. |
+| `OutputFormat` | `string` | `pcm_{SampleRate}` | `ulaw_*`, `alaw_*`, `mp3_*`, `opus_*` and `pcm_*` set the codec. A PCM rate ElevenLabs has no format for (such as 12000) is requested as `pcm_24000` and resampled. |
 | `UseStreaming` | `bool` | false | Websocket mode with word timestamps. |
 | `VoiceSettings` | `*elevenlabs.VoiceSettings` | stability 0.5, similarity boost 0.75 | |
 | `Language` | `string` | none | Sent only with `eleven_flash_v2_5` or `eleven_turbo_v2_5`. |
@@ -364,7 +364,7 @@ Fish Audio live TTS over a websocket with MessagePack messages. Conventional key
 | --- | --- | --- | --- |
 | `APIKey` | `string` | none | |
 | `ReferenceID` | `string` | none | The voice (stored as `Voice`). |
-| `Model` | `string` | `s2.1-pro` | |
+| `Model` | `string` | `s3-pro` | |
 | `Language` | `string` | none | |
 | `Latency` | `string` | `balanced` | |
 | `Speed` | `float64` | 1 | |
@@ -655,8 +655,8 @@ Sarvam over a websocket (`NewTTSService`) or HTTP (`NewHTTPTTSService`), aimed a
 | Field | Type | Default | Meaning |
 | --- | --- | --- | --- |
 | `APIKey` | `string` | none | |
-| `Model` | `string` | `bulbul:v3` | Must be one of `bulbul:v2`, `bulbul:v3-beta`, `bulbul:v3`, `bulbul:v4-flash`. |
-| `VoiceID` | `string` | the model's default speaker (`shubh` for v3) | |
+| `Model` | `string` | `bulbul:v4-flash`, or `bulbul:v3` (with a warning) when `VoiceID` is a bulbul:v3 voice | Must be one of `bulbul:v2`, `bulbul:v3-beta`, `bulbul:v3`, `bulbul:v4-flash`. v4-flash refuses v3 voices; set `bulbul:v3` for the extension languages v4-flash doesn't serve. |
+| `VoiceID` | `string` | the model's default speaker (`shubh_en_narration_gentle` for v4-flash, `shubh` for v3) | |
 | `Language` | `string` | `en-IN` | |
 | `Pace` | `float64` | 0 (not set) | Stored as `Speed`. |
 | `DictID` | `string` | none | Pronunciation dictionary ID, sent as `dict_id` (bulbul:v3 and bulbul:v4-flash). |
