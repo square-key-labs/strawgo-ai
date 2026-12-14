@@ -41,6 +41,7 @@ All LLM services return `*llmservice.Service` (or embed it), so function calling
 | AWS Bedrock | `src/services/aws/bedrock` | `NewLLMService`, `NewLLMServiceWithClient` | AWS SDK (`ConverseStream`) | tools, prompt caching, additional model request fields | unit-tested |
 | Azure OpenAI | `src/services/azureopenai` | `NewLLMService` | HTTP streaming (SSE) | tools, deployment or `/openai/v1` endpoints | untested |
 | Cerebras | `src/services/cerebras` | `NewLLMService` | HTTP streaming (SSE) | tools | untested |
+| Deepgram | `src/services/deepgram` | `NewLLMService` | HTTP streaming (SSE) to `/v1/think` | tools, reasoning effort; `think-fast` requires the Model Improvement Program | mock-tested |
 | DeepSeek | `src/services/deepseek` | `NewLLMService` | HTTP streaming (SSE) | tools, reasoning content (off by default) | untested |
 | Fireworks | `src/services/fireworks` | `NewLLMService` | HTTP streaming (SSE) | tools | untested |
 | Google Gemini | `src/services/gemini` | `NewLLMService` | HTTP streaming (SSE) | tools, thinking | mock-tested |
@@ -66,12 +67,13 @@ All STT services except OpenAI Realtime STT (`openai_realtime`) embed `*stt.Base
 
 | Provider | Package | Constructor | Connection | Notable capabilities | Status |
 | --- | --- | --- | --- | --- | --- |
-| AssemblyAI | `src/services/assemblyai` | `NewSTTService` | websocket | keyterms, end-of-turn callback | mock-tested |
+| AssemblyAI | `src/services/assemblyai` | `NewSTTService` | websocket | keyterms, end-of-turn callback, manual turn mode | mock-tested |
 | AWS Transcribe | `src/services/aws/transcribe` | `NewSTTService`, `NewSTTServiceWithClient` | AWS SDK (streaming) | language identification, vocabularies, speaker labels | untested |
 | Azure Speech | `src/services/azure` | `NewSTTService` | websocket | region or custom endpoint | mock-tested |
 | Cartesia | `src/services/cartesia` | `NewSTTService` | websocket | keyterms, finalize on end of speech | untested |
 | Deepgram | `src/services/deepgram` | `NewSTTService` | websocket | interim results, smart format, mulaw/alaw input | mock-tested |
-| Deepgram Flux | `src/services/deepgram` | `NewFluxSTTService` | websocket | server-side turn detection, speculative replies on eager end of turn | mock-tested |
+| Deepgram pre-recorded | `src/services/deepgram` | `NewSegmentedSTTService` | HTTP, segmented | language detection, regional endpoint | mock-tested |
+| Deepgram Flux | `src/services/deepgram` | `NewFluxSTTService` | websocket | server-side turn detection, speculative replies on eager end of turn, pipeline-driven turns with `ForceEndTurn` | mock-tested |
 | ElevenLabs Scribe | `src/services/elevenlabs` | `NewSTTService` | HTTP, segmented | keyterms, diarization, audio-event tags | untested |
 | ElevenLabs Scribe Realtime | `src/services/elevenlabs` | `NewRealtimeSTTService` | websocket | manual or VAD commit, language detection | untested |
 | fal (Wizper) | `src/services/fal` | `NewSTTService` | HTTP, segmented | transcribe or translate task | untested |
@@ -82,8 +84,8 @@ All STT services except OpenAI Realtime STT (`openai_realtime`) embed `*stt.Base
 | OpenAI Realtime transcription | `src/services/openai` | `NewRealtimeSTTService` | websocket | optional server-side turn detection, noise reduction | untested |
 | OpenAI Realtime STT (standalone) | `src/services/openai_realtime` | `NewSTTService` | websocket | GA transcription session, server VAD option, language, noise reduction; not built on `stt.Base` | mock-tested |
 | Sarvam | `src/services/sarvam` | `NewSTTService` | websocket | Indian languages, optional vendor VAD signals | untested |
-| Sarvam Realtime | `src/services/sarvam` | `NewRealtimeSTTService` | websocket | low latency, server-side speech detection, interim transcripts, `saaras:v3-realtime` or `saaras:v4` | mock-tested |
-| Soniox | `src/services/soniox` | `NewSTTService` | websocket | language hints, diarization, optional server-side turn detection | untested |
+| Sarvam Realtime | `src/services/sarvam` | `NewRealtimeSTTService` | websocket | low latency, server-side speech detection, interim transcripts, `saaras:v4` (default) or `saaras:v3-realtime`, runtime keyterms | mock-tested |
+| Soniox | `src/services/soniox` | `NewSTTService` | websocket | language hints, diarization, optional server-side turn detection, stream reconnect | mock-tested |
 | Whisper (OpenAI API) | `src/services/whisper` | `NewSTTService` | HTTP, segmented | any Whisper-compatible endpoint | mock-tested |
 
 ## TTS
@@ -99,6 +101,7 @@ All TTS services embed `*tts.Base`. See [TTS providers](tts.md).
 | Cartesia (HTTP) | `src/services/cartesia` | `NewHTTPTTSService` | HTTP | generation config | untested |
 | Deepgram Aura | `src/services/deepgram` | `NewTTSService` | websocket | mulaw/alaw output | mock-tested |
 | Deepgram Aura (HTTP) | `src/services/deepgram` | `NewHTTPTTSService` | HTTP | speed | untested |
+| Deepgram Flux (HTTP) | `src/services/deepgram` | `NewFluxHTTPTTSService` | HTTP (`/v2/speak`) | expressivity, volume normalization, tags | mock-tested |
 | ElevenLabs | `src/services/elevenlabs` | `NewTTSService` | websocket (`UseStreaming`) or HTTP | word timestamps in websocket mode, token streaming | mock-tested |
 | ElevenLabs (HTTP with timestamps) | `src/services/elevenlabs` | `NewHTTPTTSService` | HTTP streaming | word timestamps | untested |
 | Fish Audio | `src/services/fish` | `NewTTSService` | websocket (MessagePack) | reference voices, latency mode | untested |
@@ -109,15 +112,19 @@ All TTS services embed `*tts.Base`. See [TTS providers](tts.md).
 | MiniMax | `src/services/minimax` | `NewTTSService` | HTTP | group ID, extra params | untested |
 | Neuphonic | `src/services/neuphonic` | `NewTTSService` | websocket | token streaming | untested |
 | Neuphonic (HTTP) | `src/services/neuphonic` | `NewHTTPTTSService` | HTTP | speed, temperature | untested |
-| OpenAI | `src/services/openai` | `NewTTSService` | HTTP | voice instructions, resampling from 24 kHz | untested |
+| OpenAI Realtime | `src/services/openai` | `NewRealtimeTTSService` | websocket | voice instructions, sentences in parallel played in order, resampling from 24 kHz | mock-tested |
+| OpenAI Speech API (deprecated, shuts down 2027-01-06) | `src/services/openai` | `NewTTSService` | HTTP | voice instructions, resampling from 24 kHz | untested |
 | Piper (self-hosted) | `src/services/piper` | `NewTTSService` | HTTP | no API key | untested |
+| Plivo | `src/services/plivo` | `NewTTSService` | websocket | word timestamps, token streaming, one context per turn | mock-tested |
+| Plivo (HTTP) | `src/services/plivo` | `NewHTTPTTSService` | HTTP | one Batch API request per sentence | mock-tested |
 | Resemble | `src/services/resemble` | `NewTTSService` | websocket | word timestamps | untested |
 | Rime | `src/services/rime` | `NewTTSService` | websocket | word timestamps, token streaming | untested |
 | Rime (HTTP) | `src/services/rime` | `NewHTTPTTSService` | HTTP | speed, extra params | untested |
 | Sarvam | `src/services/sarvam` | `NewTTSService` | websocket | Indian languages, token streaming | untested |
-| Sarvam (HTTP) | `src/services/sarvam` | `NewHTTPTTSService` | HTTP | pace | untested |
+| Sarvam (HTTP) | `src/services/sarvam` | `NewHTTPTTSService` | HTTP | pace, pitch, loudness, temperature, pronunciation dictionary | untested |
 | Speechify | `src/services/speechify` | `NewTTSService` | HTTP streaming | word timestamps | untested |
 | XTTS (self-hosted) | `src/services/xtts` | `NewTTSService` | HTTP | no API key | untested |
+| Zoom AI | `src/services/zoom` | `NewHTTPTTSService` | HTTP streaming | resampling from 44.1 kHz, long text split | mock-tested |
 
 ## Speech-to-speech
 
@@ -127,6 +134,7 @@ These services replace the STT, LLM and TTS trio with one model. They are not bu
 | --- | --- | --- | --- | --- | --- |
 | OpenAI Realtime | `src/services/openai_realtime` | `NewLLMService`, `NewOpenAIRealtimeLLMService` | websocket | GA API, `gpt-realtime-2.1`, tools, server or semantic VAD, input transcription, noise reduction, truncation | mock-tested |
 | Gemini Live | `src/services/gemini` | `NewLiveService`, `NewGeminiLiveService` | websocket | `gemini-3.8-live`, tools, server VAD, context window compression | mock-tested |
+| Rime Realtime | `src/services/rime` | `NewRealtimeLLMService` | websocket | Prism, tools with fillers, settings updates without reconnect, interruption rules, speech speed, token usage | mock-tested |
 
 > [!NOTE]
 > Speechmatics STT and AWS Nova Sonic have no integration in this repository.
@@ -157,6 +165,7 @@ The same status values apply to the rest of the framework. "mock-tested" here me
 | WebSocket client (`Dial`) | `src/transports` | mock-tested | [WebSocket client](../guides/websocket-client.md) |
 | WebRTC handler, G.711 (PCMU/PCMA) | `src/transports/webrtc` | mock-tested | [WebRTC](../guides/webrtc.md) |
 | WebRTC Opus codec (build tag `opus`) | `src/transports/webrtc` | untested: CI compiles it with libopus, but no test exercises the codec | [WebRTC](../guides/webrtc.md) |
+| Native SIP: UDP/TCP/TLS, registration, G.711, SRTP, DTMF, REFER | `src/transports/sip` | mock-tested over loopback against a `sipgo` peer; no real registrar, PBX or carrier | [SIP](../guides/sip.md) |
 | Daily, LiveKit, video on any transport | none | not available | |
 | Twilio serializer: media, `mark` playback ack, DTMF, clear | `src/serializers` | unit-tested | [Twilio telephony](../guides/telephony-twilio.md) |
 | Twilio, Telnyx and Plivo REST hang-up | `src/serializers` | mock-tested | [Telephony providers](../guides/telephony-providers.md) |

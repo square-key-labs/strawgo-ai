@@ -420,3 +420,14 @@ func TestServiceEmitsFramesWithoutTouchingContext(t *testing.T) {
 		t.Errorf("service must not mutate the context; len = %d", c.Len())
 	}
 }
+
+func TestNewProviderSharesDefaultHTTPClient(t *testing.T) {
+	a, b := NewProvider(LLMConfig{}), NewProvider(LLMConfig{})
+	if a.client != b.client {
+		t.Fatal("providers without an HTTPClient should share one default client")
+	}
+	custom := &http.Client{}
+	if got := NewProvider(LLMConfig{HTTPClient: custom}).client; got != custom {
+		t.Fatal("user-supplied HTTPClient must win")
+	}
+}

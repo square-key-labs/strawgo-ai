@@ -145,8 +145,8 @@ The sink is how a streaming provider sends results back. It is safe to call from
 
 | Method | Effect |
 | --- | --- |
-| `Transcript(t Transcript)` | Empty text is ignored. `Final: false` pushes an `InterimTranscriptionFrame`; `Final: true` pushes a `TranscriptionFrame` and records TTFB and usage metrics. |
-| `Push(frame frames.Frame, direction frames.FrameDirection)` | Push any other frame, for example `UserStartedSpeakingFrame` from a vendor's own turn detection. |
+| `Transcript(t Transcript)` | Empty text is ignored, except `Final: true, Finalized: true` answering the `Finalize` the base requested at the end of speech, which pushes a `TranscriptionFinalizedFrame` and records TTFB; a confirmation after the user spoke again pushes nothing. `Final: false` pushes an `InterimTranscriptionFrame`; `Final: true` pushes a `TranscriptionFrame` and records TTFB and usage metrics; it keeps `Finalized` only for the first finalized result of the turn, and not for one that answers a `Finalize` after the user spoke again. |
+| `Push(frame frames.Frame, direction frames.FrameDirection)` | Push any other frame, for example `UserStartedSpeakingFrame` from a vendor's own turn detection. A downstream `TranscriptionFrame`, `InterimTranscriptionFrame` or `EagerTranscriptionFrame` goes through the text transforms first. |
 | `Error(err error, fatal bool)` | Push an `ErrorFrame` upstream. Fatal errors cancel the task by default. |
 
 ### Base methods and frames
@@ -158,13 +158,14 @@ The sink is how a streaming provider sends results back. It is safe to call from
 | `SetLanguage(language string)`, `SetModel(model string)` | `UpdateSettings` with one field; errors are logged. |
 | `SampleRate() int` | The input sample rate in use. |
 | `Muted() bool` | Whether an `STTMuteFrame` muted the service. |
+| `AddTextTransformer(fn TextTransform, kind TranscriptionType) (remove func())` | Rewrite transcripts of `kind` (`TranscriptionFinal`, `TranscriptionInterim` or `TranscriptionAny`) before they are pushed. `fn(text, kind)` sees an eager transcript as `TranscriptionFinal`. Transforms run in order; call `remove` to drop one. Safe from any goroutine. |
 
 | Frame | Action |
 | --- | --- |
 | `AudioFrame` (downstream) | Sent to the provider; forwarded unless `DropAudio`. |
 | `VADUserStartedSpeakingFrame`, `UserStartedSpeakingFrame` | Start of an utterance (segmented: begin a segment). |
 | `VADUserStoppedSpeakingFrame`, `UserStoppedSpeakingFrame` | End of an utterance: arm TTFB, call `Finalize`, close the segment. |
-| `STTMuteFrame` | Set muted; consumed. |
+| `STTMuteFrame` | Set muted; consumed. Segmented: muting outside a segment also drops the pre-roll audio. |
 | `STTUpdateSettingsFrame` | Apply if `Service` is nil or names this processor; consumed. |
 | `EndFrame`, `CancelFrame` | Disconnect gracefully or immediately. |
 
@@ -292,13 +293,13 @@ The base only acts on downstream frames; upstream frames pass straight through.
 | `EndFrame` | Finish the turn, wait up to 10 s for playback to drain, disconnect gracefully. |
 | `CancelFrame` | Drop audio and disconnect immediately. |
 
-For each context the base emits, downstream and in order: `TTSStartedFrame{ContextID}`, `TTSAudioFrame`s (with `ContextID` set), a `TTSTextFrame` per spoken sentence or word, then `TTSStoppedFrame`. It also pushes `TTSStartedFrame` and `TTSStoppedFrame` upstream so the aggregators see them. When it sends text to the provider it pushes a `TTSQueuedTextFrame{Text, TextType, ContextID, PlaybackTracked}` downstream right away; it is a system frame, so it is not held behind audio, and the assistant aggregator uses it to know what was queued but not yet played. `PlaybackTracked` is true for HTTP providers and for streaming providers with `WordTimestamps`, whose `TTSTextFrame`s follow the audio they describe. When a context is closed (the LLM response ended, or a `TTSSpeakFrame` was sent) it pushes `TTSQueuedTextFrame{ContextID, Complete: true}`; an interrupted context is never marked complete. `tts.SplitSentences(text)` splits text into sentences with the same rules the base uses to aggregate LLM text. Other non-system frames are held in order behind the audio that precedes them. With metrics on it reports TTFB, character usage and, for HTTP providers, processing time.
+For each context the base emits, downstream and in order: `TTSStartedFrame{ContextID}`, `TTSAudioFrame`s (with `ContextID` set), a `TTSTextFrame` per spoken sentence or word, then `TTSStoppedFrame`. It also pushes `TTSStartedFrame` and `TTSStoppedFrame` upstream so the aggregators see them. When it sends text to the provider it pushes a `TTSQueuedTextFrame{Text, TextType, ContextID, PlaybackTracked}` downstream right away; it is a system frame, so it is not held behind audio, and the assistant aggregator uses it to know what was queued but not yet played. `PlaybackTracked` is true for HTTP providers and for streaming providers with `WordTimestamps`, whose `TTSTextFrame`s follow the audio they describe. When a context is closed (the LLM response ended, or a `TTSSpeakFrame` was sent) it pushes `TTSQueuedTextFrame{ContextID, Complete: true}`; an interrupted context is never marked complete. `tts.SplitSentences(text)` splits text into sentences with the same rules the base uses to aggregate LLM text. Abbreviations such as `Dr.`, Turkish `Doç.` and `Cad.`, and Polish `r.` and `godz.` do not end a sentence, nor does a number followed by a full stop when the next word starts in lowercase (`3. taksit`). Other non-system frames are held in order behind the audio that precedes them. With metrics on it reports TTFB, character usage and, for HTTP providers, processing time.
 
 Helpers:
 
 | Helper | Purpose |
 | --- | --- |
-| `MarkdownFilter{}` | A `TextFilter` that strips links, headings, bullets and emphasis markers. |
+| `MarkdownFilter{}` | A `TextFilter` that strips links, headings (closing `#` runs included), bullets, rules, blockquote markers and emphasis markers. Inline code and backslash-escaped characters (`\_`, `\#`) are kept as written, the escape without its backslash. A heading needs a space after its `#`s and a blockquote a space after its `>`, so `>= 3`, `#1` and a lone `#` or `>` token are kept. |
 | `transforms.NewVoiceFormatter(opts)` | In `src/utils/text/transforms`: a `TextFilter` that rewrites phone numbers, OTPs and ids, money, dates, percentages, units, acronyms and emails into speakable words for `en-US`, `en-IN` or `hi-IN`. Nothing is on unless you add it. See [Text for speech](../guides/text-for-speech.md). |
 | `SkipWAVHeader(r io.Reader) io.Reader` | Skip a RIFF/WAVE header, if present, so only sample data is read. |
 | `NewReadCloser(r io.Reader, c io.Closer) io.ReadCloser` | Pair a wrapped reader with the original closer. |
@@ -353,7 +354,7 @@ Call `Start(ctx)` from your provider's `Connect`, and `Close(graceful)` from `Di
 | `OnOpen` | `func(w Writer) error` | none | Runs after each connect, before queued messages are sent; use it to send a setup message. An error counts as a failed attempt. |
 | `OnMessage` | `func(messageType int, data []byte)` | none | Each received message. |
 | `OnDisconnect` | `func(err error)` | none | A connection was lost unexpectedly. |
-| `OnError` | `func(err error, fatal bool)` | none | Connection failures; `fatal` once reconnection gives up. |
+| `OnError` | `func(err error, fatal bool)` | none | Connection failures; `fatal` once reconnecting after dropped connections gives up. Four refused connections in a row, or one permanent refusal (401, 402, 403), end the session with a non-fatal `*reconnect.GaveUpError` (category `configuration`, or the cause's own permanent category). |
 | `CloseMessage` | `*Message` | none | Sent on graceful close; the session then waits for the server to close. |
 | `DrainOnClose` | `bool` | false | On graceful close without a `CloseMessage`, still wait for the server to close. |
 | `KeepaliveIdle` | `time.Duration` | 0 (off) | Send `Keepalive()` after this long with no writes. |
@@ -364,7 +365,7 @@ Call `Start(ctx)` from your provider's `Connect`, and `Close(graceful)` from `Di
 | `QueueSize` | `int` | 512 | Messages buffered while sending or disconnected. |
 | `Backoff` | `Backoff` | see below | Reconnection policy. |
 
-`Backoff`: `Initial` (default 250 ms), `Max` (default 10 s), `MaxAttempts` (default 10; negative means never give up). Each delay is a random value between half and all of `Initial` doubled per attempt, capped at `Max`. Failures reset after a connection stays up for 5 s.
+`Backoff` applies to dropped connections: `Initial` (default 250 ms), `Max` (default 10 s), `MaxAttempts` (default 10; negative means never give up). Each delay is a random value between half and all of `Initial` doubled per attempt, capped at `Max`. Failures reset after a connection stays up for 5 s. A refused connection does not use `Backoff`: it is retried at once, then twice more 4 s apart, waiting at least the `Retry-After` header (up to 30 s), and the session gives up after four failures in a row, or at once on a permanent refusal (401, 402, 403). The count resets after a successful connection.
 
 | Method | Description |
 | --- | --- |

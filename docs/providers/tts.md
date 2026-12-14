@@ -11,10 +11,10 @@ A TTS service is a pipeline **processor** that receives the LLM's text (`LLMText
 
 | If you need | Use | Why |
 | --- | --- | --- |
-| Word-level timestamps, so the context records the reply word by word up to a barge-in | Cartesia, ElevenLabs (`UseStreaming`), ElevenLabs HTTP, Inworld, Resemble, Rime, Speechify | these set `WordTimestamps` and report words to the base |
-| Speech to start before a full sentence is ready | Cartesia, ElevenLabs (`UseStreaming`), Inworld, Neuphonic, Rime, Sarvam with `StreamTokens` | they send tokens instead of sentences |
-| One persistent connection for the whole call | the websocket providers: Cartesia, Deepgram, ElevenLabs (`UseStreaming`), Fish, Inworld, Neuphonic, Resemble, Rime, Sarvam | they open a socket at start and reuse it |
-| A plain HTTP request per sentence | the HTTP providers: Azure, Google, OpenAI, Groq, MiniMax, Async, Polly, Cartesia HTTP, Deepgram HTTP, Neuphonic HTTP, Rime HTTP, Sarvam HTTP, Piper, XTTS | nothing to keep alive between turns |
+| Word-level timestamps, so the context records the reply word by word up to a barge-in | Cartesia, ElevenLabs (`UseStreaming`), ElevenLabs HTTP, Inworld, Plivo, Resemble, Rime, Speechify | these set `WordTimestamps` and report words to the base |
+| Speech to start before a full sentence is ready | Cartesia, ElevenLabs (`UseStreaming`), Inworld, Neuphonic, Plivo, Rime, Sarvam with `StreamTokens` | they send tokens instead of sentences |
+| One persistent connection for the whole call | the websocket providers: Cartesia, Deepgram, ElevenLabs (`UseStreaming`), Fish, Inworld, Neuphonic, OpenAI Realtime, Plivo, Resemble, Rime, Sarvam | they open a socket at start and reuse it |
+| A plain HTTP request per sentence | the HTTP providers: Azure, Google, OpenAI Speech API (deprecated), Groq, MiniMax, Async, Polly, Cartesia HTTP, Deepgram HTTP, Deepgram Flux HTTP, Neuphonic HTTP, Plivo HTTP, Rime HTTP, Sarvam HTTP, Zoom AI, Piper, XTTS | nothing to keep alive between turns |
 | A model you host yourself | `piper`, `xtts` | no API key; you give the server URL |
 | mu-law or a-law output | Deepgram (`Encoding`), Azure (`OutputFormat`), Google (`Encoding`), Async (`Encoding`), ElevenLabs (`OutputFormat`), Cartesia (`Encoding`) | the service tags its audio with that codec, so telephony audio needs no PCM step at the vendor |
 
@@ -224,7 +224,7 @@ func newCartesia() *cartesia.TTSService {
 }
 ```
 
-Word timestamps are always requested. Settings are read for every request, so a runtime change applies from the next sentence without reconnecting.
+Word timestamps are always requested. Settings are read for every request, so a runtime change applies from the next sentence without reconnecting. For Chinese, Japanese and Thai, which Cartesia timestamps one character at a time, marks and punctuation join the character before them and the words keep the text's own spacing, so the transcript reads as written.
 
 ### Cartesia over HTTP
 
@@ -278,6 +278,29 @@ func newDeepgramHTTP() *deepgram.HTTPTTSService {
 }
 ```
 
+### Deepgram Flux over HTTP
+
+`NewFluxHTTPTTSService` synthesizes Flux voices with one `POST /v2/speak` request per sentence. Use it where a websocket is not wanted; it keeps no acoustic state between turns.
+
+| Field | Type | Default | Meaning |
+| --- | --- | --- | --- |
+| `APIKey` | `string` | none | |
+| `Voice` | `string` | `flux-heather-en` | Sent as the `model` query parameter. |
+| `SampleRate` | `int` | pipeline output rate | Flux synthesizes 8000, 16000, 24000, 32000, 44100 and 48000 Hz. |
+| `Speed` | `float64` | 0 (not sent) | |
+| `Expressivity` | `*int` | nil | -2 to 2, calm to animated. |
+| `NormalizeVolume` | `*bool` | nil | |
+| `MIPOptOut` | `*bool` | nil | |
+| `Tags` | `[]string` | none | One `tag` query parameter each. |
+| `URL` | `string` | `https://api.deepgram.com/v2/speak` | |
+| `HTTPClient` | `*http.Client` | `&http.Client{}` | |
+
+```go
+func newDeepgramFluxHTTP() *deepgram.FluxHTTPTTSService {
+	return deepgram.NewFluxHTTPTTSService(deepgram.FluxHTTPTTSConfig{APIKey: os.Getenv("DEEPGRAM_API_KEY")})
+}
+```
+
 ## ElevenLabs
 
 `elevenlabs.NewTTSService` runs over a websocket when `UseStreaming` is true, and over HTTP otherwise. Conventional key variables: `ELEVENLABS_API_KEY`, `ELEVENLABS_VOICE_ID`.
@@ -287,7 +310,7 @@ func newDeepgramHTTP() *deepgram.HTTPTTSService {
 | `APIKey` | `string` | none | |
 | `VoiceID` | `string` | none | |
 | `Model` | `string` | none | Set it; there is no default in this constructor. |
-| `OutputFormat` | `string` | `pcm_{SampleRate}` | `ulaw_*`, `alaw_*`, `mp3_*`, `opus_*` and `pcm_*` set the codec. |
+| `OutputFormat` | `string` | `pcm_{SampleRate}` | `ulaw_*`, `alaw_*`, `mp3_*`, `opus_*` and `pcm_*` set the codec. A PCM rate ElevenLabs has no format for (such as 12000) is requested as `pcm_24000` and resampled. |
 | `UseStreaming` | `bool` | false | Websocket mode with word timestamps. |
 | `VoiceSettings` | `*elevenlabs.VoiceSettings` | stability 0.5, similarity boost 0.75 | |
 | `Language` | `string` | none | Sent only with `eleven_flash_v2_5` or `eleven_turbo_v2_5`. |
@@ -341,7 +364,7 @@ Fish Audio live TTS over a websocket with MessagePack messages. Conventional key
 | --- | --- | --- | --- |
 | `APIKey` | `string` | none | |
 | `ReferenceID` | `string` | none | The voice (stored as `Voice`). |
-| `Model` | `string` | `s2.1-pro` | |
+| `Model` | `string` | `s3-pro` | |
 | `Language` | `string` | none | |
 | `Latency` | `string` | `balanced` | |
 | `Speed` | `float64` | 1 | |
@@ -483,7 +506,38 @@ Runtime changes reconnect the websocket service.
 
 ## OpenAI
 
-HTTP synthesis with `/v1/audio/speech`. Conventional key variable: `OPENAI_API_KEY`.
+`NewRealtimeTTSService` speaks text through the Realtime API over one websocket. Conventional key variable: `OPENAI_API_KEY`.
+
+| Field | Type | Default | Meaning |
+| --- | --- | --- | --- |
+| `APIKey` | `string` | none | |
+| `BaseURL` | `string` | `wss://api.openai.com/v1/realtime` | The model is added as `?model=`. |
+| `Model` | `string` | `gpt-realtime-2.1-mini` | A change reconnects the websocket. |
+| `Voice` | `string` | `marin` | |
+| `Instructions` | `string` | none | Delivery instructions, added to the service's own read-it-word-for-word instructions. |
+| `Speed` | `float64` | 0 (server default 1.0) | Sent with `session.update`; a runtime change sends a new one. |
+| `ReasoningEffort` | `string` | `minimal` | Sent only for `gpt-realtime-2` and later. |
+| `SampleRate` | `int` | pipeline output rate | OpenAI returns 24 kHz; the service resamples to this rate. |
+
+```go
+func newOpenAITTS() *openai.RealtimeTTSService {
+	return openai.NewRealtimeTTSService(openai.RealtimeTTSConfig{
+		APIKey:       os.Getenv("OPENAI_API_KEY"),
+		Voice:        "marin",
+		Instructions: "Speak warmly and at a calm pace.",
+	})
+}
+```
+
+- Each sentence is its own out-of-band response (`conversation: "none"`), so the text never becomes a conversation. Sentences synthesize in parallel and their audio plays in sentence order.
+- A barge-in cancels every response still speaking, including one the server creates after the barge-in. A rejected request is reported once and ends its sentence at once; an error that names no request ends the oldest sentence still waiting for its response.
+
+### OpenAI Speech API (deprecated)
+
+> [!WARNING]
+> OpenAI shuts down `gpt-4o-mini-tts`, `tts-1` and `tts-1-hd`, every model the Speech API serves, on January 6, 2027. After that `NewTTSService` cannot synthesize speech. Use `NewRealtimeTTSService`.
+
+HTTP synthesis with `/v1/audio/speech`.
 
 | Field | Type | Default | Meaning |
 | --- | --- | --- | --- |
@@ -495,16 +549,6 @@ HTTP synthesis with `/v1/audio/speech`. Conventional key variable: `OPENAI_API_K
 | `Speed` | `float64` | 0 (not set) | |
 | `SampleRate` | `int` | pipeline output rate | OpenAI returns 24 kHz; the service resamples to this rate. |
 | `HTTPClient` | `*http.Client` | `&http.Client{}` | |
-
-```go
-func newOpenAITTS() *openai.TTSService {
-	return openai.NewTTSService(openai.TTSConfig{
-		APIKey:       os.Getenv("OPENAI_API_KEY"),
-		Voice:        "coral",
-		Instructions: "Speak warmly and at a calm pace.",
-	})
-}
-```
 
 ## Piper (self-hosted)
 
@@ -524,6 +568,42 @@ func newPiper() *piper.TTSService {
 	return piper.NewTTSService(piper.TTSConfig{BaseURL: "http://localhost:5000"})
 }
 ```
+
+## Plivo
+
+Plivo's Koyal model over the Realtime API websocket (`NewTTSService`) or one Batch API request per sentence (`NewHTTPTTSService`). Authentication is HTTP Basic with the auth ID and token.
+
+| Field | Type | Default | Meaning |
+| --- | --- | --- | --- |
+| `AuthID` | `string` | none | |
+| `AuthToken` | `string` | none | |
+| `URL` | `string` | websocket: `wss://api.plivo.com`; HTTP: `https://api.plivo.com` | The account path is added. |
+| `ClientRef` | `string` | none | Sent as `client-ref`; Plivo's API ID of each request starts with it. |
+| `Model` | `string` | `koyal-v1` | |
+| `VoiceID` | `string` | `lC7qzMoRE7SSjaNCVeff` (Hailey, US English) | |
+| `Language` | `string` | none (detected per sentence) | `en-IN`, `en-US`, `en-GB`, `en-AU` keep their region; other codes are sent as the base code, such as `hi`. |
+| `Speed` | `float64` | 0 (not sent) | Sent as `pace`, 0.7 to 1.2. |
+| `Volume` | `float64` | 0 (not sent) | 0.5 to 2.0. |
+| `PronunciationDictionaryID` | `string` | none | |
+| `Seed` | `*int64` | nil | |
+| `Continuation` | `*bool` | nil | Realtime only: whether a context continues the previous one's speech. |
+| `TextNormalization` | `*bool` | nil | |
+| `SampleRate` | `int` | pipeline output rate | 8000, 16000, 22050, 24000, 32000, 44100 or 48000 Hz. |
+| `AggregateSentences` | `bool` | false | Websocket only. By default tokens are sent as they arrive and Plivo cuts the sentences. |
+| `HTTPClient` | `*http.Client` | `&http.Client{}` | HTTP only. |
+
+```go
+func newPlivoTTS() *plivo.TTSService {
+	return plivo.NewTTSService(plivo.TTSConfig{
+		AuthID:    os.Getenv("PLIVO_AUTH_ID"),
+		AuthToken: os.Getenv("PLIVO_AUTH_TOKEN"),
+		Language:  "hi-IN",
+	})
+}
+```
+
+- The websocket service speaks each turn as one context and reports word timestamps. The first text of a context carries its settings, so a settings change applies from the next context.
+- A barge-in sends `cancel` for the context and keeps the connection; late events for it are ignored.
 
 ## Resemble
 
@@ -575,12 +655,13 @@ Sarvam over a websocket (`NewTTSService`) or HTTP (`NewHTTPTTSService`), aimed a
 | Field | Type | Default | Meaning |
 | --- | --- | --- | --- |
 | `APIKey` | `string` | none | |
-| `Model` | `string` | `bulbul:v3` | Must be one of `bulbul:v2`, `bulbul:v3-beta`, `bulbul:v3`, `bulbul:v4-flash`. |
-| `VoiceID` | `string` | the model's default speaker (`shubh` for v3) | |
+| `Model` | `string` | `bulbul:v4-flash`, or `bulbul:v3` (with a warning) when `VoiceID` is a bulbul:v3 voice | Must be one of `bulbul:v2`, `bulbul:v3-beta`, `bulbul:v3`, `bulbul:v4-flash`. v4-flash refuses v3 voices; set `bulbul:v3` for the extension languages v4-flash doesn't serve. |
+| `VoiceID` | `string` | the model's default speaker (`shubh_en_narration_gentle` for v4-flash, `shubh` for v3) | |
 | `Language` | `string` | `en-IN` | |
 | `Pace` | `float64` | 0 (not set) | Stored as `Speed`. |
+| `DictID` | `string` | none | Pronunciation dictionary ID, sent as `dict_id` (bulbul:v3 and bulbul:v4-flash). |
 | `SampleRate` | `int` | pipeline output rate | |
-| `Params` | `map[string]any` | none | |
+| `Params` | `map[string]any` | none | Extra fields such as `pitch`, `loudness` and `temperature`; bulbul:v3 and bulbul:v4-flash take all three, bulbul:v2 only `pitch` and `loudness`. |
 | `StreamTokens` | `bool` | false | Websocket only. |
 | `URL` | `string` | websocket: `wss://api.sarvam.ai/text-to-speech/ws`; HTTP: `https://api.sarvam.ai` | |
 | `HTTPClient` | `*http.Client` | `&http.Client{}` | HTTP only. |
@@ -591,7 +672,7 @@ func newSarvamTTS() *sarvam.TTSService {
 }
 ```
 
-A runtime model change reconnects the websocket; other changes are sent as a config message. An unknown model is rejected with an error frame.
+A runtime model change reconnects the websocket; other changes are sent as a config message. An unknown model is rejected with an error frame. A Sarvam error is reported once, with its request ID, and ends the turn it cut short at once.
 
 ## Speechify
 
@@ -632,6 +713,28 @@ func newXTTS() *xtts.TTSService {
 }
 ```
 
+## Zoom AI
+
+`zoom.NewHTTPTTSService` sends each sentence to the Zoom AI Services Text-to-Speech API and streams the audio back. Conventional key variable: `ZOOM_AI_API_KEY`.
+
+| Field | Type | Default | Meaning |
+| --- | --- | --- | --- |
+| `APIKey` | `string` | none | API key or JWT. |
+| `URL` | `string` | `https://api.zoom.us/v2/aiservices/tts/synthesize` | |
+| `Voice` | `string` | `jenna` | |
+| `Speed` | `float64` | 0 (voice's normal rate) | 0.5 to 2.0. |
+| `Volume` | `float64` | 0 (voice's normal volume) | Above 0, up to 10. |
+| `SampleRate` | `int` | pipeline output rate | Zoom returns 44.1 kHz; the service resamples to this rate. |
+| `HTTPClient` | `*http.Client` | `&http.Client{}` | |
+
+```go
+func newZoomTTS() *zoom.HTTPTTSService {
+	return zoom.NewHTTPTTSService(zoom.TTSConfig{APIKey: os.Getenv("ZOOM_AI_API_KEY"), Voice: "ava"})
+}
+```
+
+Text over 4000 characters is sent in several requests, split at whitespace. Every request carries an `x-zm-trackingid`, which errors quote for Zoom support.
+
 ## Change voice, model or language during a call
 
 Queue a `TTSUpdateSettingsFrame` on the task. The base merges the delta into its settings. Then:
@@ -639,6 +742,8 @@ Queue a `TTSUpdateSettingsFrame` on the task. The base merges the delta into its
 - **HTTP** services and Cartesia, Resemble, Speechify, ElevenLabs HTTP and Inworld HTTP use the new settings from the next sentence.
 - Deepgram, ElevenLabs (websocket mode), Fish, Inworld, Neuphonic and Rime reconnect their websocket.
 - Sarvam reconnects for a model change and sends a config message otherwise.
+- OpenAI Realtime reconnects for a model change, sends `session.update` for a speed change, and uses the rest from the next sentence.
+- Plivo (websocket) uses the new settings from the next context.
 
 ```go
 func switchVoice(task *pipeline.PipelineTask, voiceID string) error {

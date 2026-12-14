@@ -18,6 +18,8 @@ import (
 
 	"github.com/gorilla/websocket"
 	"github.com/square-key-labs/strawgo-ai/src/frames"
+	"github.com/square-key-labs/strawgo-ai/src/logger"
+	"github.com/square-key-labs/strawgo-ai/src/services/httpclient"
 	"github.com/square-key-labs/strawgo-ai/src/services/reconnect"
 	"github.com/square-key-labs/strawgo-ai/src/services/tts"
 )
@@ -25,8 +27,8 @@ import (
 const (
 	DefaultTTSURL      = "wss://api.sarvam.ai/text-to-speech/ws"
 	DefaultTTSHTTPURL  = "https://api.sarvam.ai"
-	DefaultTTSModel    = "bulbul:v3"
-	DefaultTTSVoice    = "shubh"
+	DefaultTTSModel    = "bulbul:v4-flash"
+	DefaultTTSVoice    = "shubh_en_narration_gentle"
 	DefaultTTSLanguage = "en-IN"
 )
 
@@ -42,9 +44,19 @@ type ttsModelConfig struct {
 
 var ttsModels = map[string]ttsModelConfig{
 	"bulbul:v2":       {pitch: true, loudness: true, speaker: "anushka"},
-	"bulbul:v3-beta":  {temperature: true, speaker: "shubh"},
-	"bulbul:v3":       {temperature: true, speaker: "shubh"},
-	"bulbul:v4-flash": {pitch: true, loudness: true, speaker: "shubh_en_narration_gentle"},
+	"bulbul:v3-beta":  {pitch: true, loudness: true, temperature: true, speaker: "shubh"},
+	"bulbul:v3":       {pitch: true, loudness: true, temperature: true, speaker: "shubh"},
+	"bulbul:v4-flash": {pitch: true, loudness: true, temperature: true, speaker: "shubh_en_narration_gentle"},
+}
+
+var ttsV3Speakers = map[string]bool{
+	"aditya": true, "ritu": true, "priya": true, "neha": true, "rahul": true, "pooja": true,
+	"rohan": true, "simran": true, "kavya": true, "amit": true, "dev": true, "ishita": true,
+	"shreya": true, "ratan": true, "varun": true, "manan": true, "sumit": true, "roopa": true,
+	"kabir": true, "aayan": true, "shubh": true, "ashutosh": true, "advait": true, "anand": true,
+	"tanya": true, "tarun": true, "sunny": true, "mani": true, "gokul": true, "vijay": true,
+	"shruti": true, "suhani": true, "mohit": true, "kavitha": true, "rehan": true, "soham": true,
+	"rupali": true, "amelia": true, "sophia": true,
 }
 
 var ttsLanguages = map[string]string{
@@ -68,6 +80,7 @@ type TTSConfig struct {
 	VoiceID      string
 	Language     string
 	Pace         float64
+	DictID       string
 	SampleRate   int
 	Params       map[string]any
 	StreamTokens bool
@@ -79,6 +92,10 @@ func ttsSettings(config TTSConfig) frames.TTSSettings {
 	settings := frames.TTSSettings{Model: config.Model, Voice: config.VoiceID, Language: config.Language}
 	if settings.Model == "" {
 		settings.Model = DefaultTTSModel
+		if ttsV3Speakers[settings.Voice] {
+			logger.Warn("[SarvamTTS] voice %q is a bulbul:v3 voice and no model was set, so using bulbul:v3 rather than the default bulbul:v4-flash, which refuses it; set Model \"bulbul:v3\" to silence this warning", settings.Voice)
+			settings.Model = "bulbul:v3"
+		}
 	}
 	if settings.Voice == "" {
 		settings.Voice = ttsModels[settings.Model].speaker
@@ -93,10 +110,13 @@ func ttsSettings(config TTSConfig) frames.TTSSettings {
 		pace := config.Pace
 		settings.Speed = &pace
 	}
-	if len(config.Params) > 0 {
-		settings.Extra = make(map[string]any, len(config.Params))
+	if len(config.Params) > 0 || config.DictID != "" {
+		settings.Extra = make(map[string]any, len(config.Params)+1)
 		for k, v := range config.Params {
 			settings.Extra[k] = v
+		}
+		if config.DictID != "" {
+			settings.Extra["dict_id"] = config.DictID
 		}
 	}
 	return settings
@@ -350,18 +370,8 @@ func (s *TTSService) onMessage(sink tts.Sink, data []byte) {
 		}
 		sink.Audio(id, audio)
 	case "event":
-		if msg.Data.EventType != "final" {
-			return
-		}
-		s.mu.Lock()
-		var done string
-		if !s.stale && len(s.order) > 0 {
-			done = s.order[0]
-			s.order = append(s.order[:0], s.order[1:]...)
-		}
-		s.mu.Unlock()
-		if done != "" {
-			sink.Done(done)
+		if msg.Data.EventType == "final" {
+			s.finishCurrent(sink)
 		}
 	case "error":
 		text := "sarvam TTS: " + msg.Data.Message
@@ -369,6 +379,20 @@ func (s *TTSService) onMessage(sink tts.Sink, data []byte) {
 			text += " (request ID: " + msg.Data.RequestID + ")"
 		}
 		sink.Error(errors.New(text), false)
+		s.finishCurrent(sink)
+	}
+}
+
+func (s *TTSService) finishCurrent(sink tts.Sink) {
+	s.mu.Lock()
+	var done string
+	if !s.stale && len(s.order) > 0 {
+		done = s.order[0]
+		s.order = append(s.order[:0], s.order[1:]...)
+	}
+	s.mu.Unlock()
+	if done != "" {
+		sink.Done(done)
 	}
 }
 
@@ -386,7 +410,7 @@ func NewHTTPTTSService(config TTSConfig) *HTTPTTSService {
 	}
 	client := config.HTTPClient
 	if client == nil {
-		client = &http.Client{}
+		client = httpclient.Default()
 	}
 	s := &HTTPTTSService{apiKey: config.APIKey, baseURL: baseURL, client: client}
 	s.Base = tts.NewHTTP("SarvamHTTPTTS", s, tts.Options{Settings: ttsSettings(config), SampleRate: config.SampleRate})

@@ -36,6 +36,7 @@ type Function struct {
 	Next                 *Node
 	CancelOnInterruption bool
 	Timeout              time.Duration
+	Metadata             map[string]any
 
 	edges []*Node
 }
@@ -104,4 +105,16 @@ type Node struct {
 	PostActions     []Action
 	ContextStrategy *ContextStrategy
 	WaitForUser     bool
+	Metadata        map[string]any
+
+	parent string
+}
+
+type NodeEntered struct {
+	Node             string
+	PreviousNode     string
+	Function         string
+	Metadata         map[string]any
+	FunctionMetadata map[string]any
+	Parent           string
 }

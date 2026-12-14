@@ -129,6 +129,8 @@ func RunProcessors(tb testing.TB, procs []processors.FrameProcessor, send []fram
 	if cfg == nil {
 		cfg = pipeline.DefaultPipelineTaskConfig()
 		cfg.CancelOnIdleTimeout = false
+		cfg.EnableMetrics = false
+		cfg.EnableUsageMetrics = false
 	}
 
 	task := pipeline.NewPipelineTaskWithConfig(pipeline.NewPipeline(procs), cfg)

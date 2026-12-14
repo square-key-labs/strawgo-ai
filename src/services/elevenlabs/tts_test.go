@@ -1,10 +1,12 @@
 package elevenlabs
 
 import (
+	"bytes"
 	"context"
 	"encoding/base64"
 	"encoding/json"
 	"fmt"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -14,8 +16,10 @@ import (
 	"time"
 
 	"github.com/gorilla/websocket"
+	"github.com/square-key-labs/strawgo-ai/src/audio/resample"
 	"github.com/square-key-labs/strawgo-ai/src/frames"
 	"github.com/square-key-labs/strawgo-ai/src/processors"
+	"github.com/square-key-labs/strawgo-ai/src/services/tts"
 )
 
 type collector struct {
@@ -89,6 +93,7 @@ type fakeEleven struct {
 	mu          sync.Mutex
 	msgs        []map[string]any
 	keys        []string
+	formats     []string
 	connections atomic.Int32
 	dropFirst   bool
 }
@@ -104,6 +109,7 @@ func (f *fakeEleven) serve(t *testing.T) string {
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		f.mu.Lock()
 		f.keys = append(f.keys, r.Header.Get("xi-api-key"))
+		f.formats = append(f.formats, r.URL.Query().Get("output_format"))
 		f.mu.Unlock()
 		conn, err := upgrader.Upgrade(w, r, nil)
 		if err != nil {
@@ -184,6 +190,38 @@ func TestElevenLabsTTS_WebsocketTurnAndWords(t *testing.T) {
 	}
 }
 
+func TestElevenLabsTTS_ResamplesUnsupportedOutputRate(t *testing.T) {
+	fake := &fakeEleven{}
+	url := fake.serve(t)
+	s := NewTTSService(TTSConfig{APIKey: "k", VoiceID: "voice", UseStreaming: true, WebsocketURL: url})
+	_, down := wire(t, s)
+	start := frames.NewStartFrame()
+	start.AudioOutSampleRate = 12000
+	_ = s.QueueFrame(start, frames.Downstream)
+	speakTurn(s, "Hi you. ")
+	waitFor(t, "turn end", func() bool { return count[*frames.LLMFullResponseEndFrame](down.frames()) == 1 })
+	fake.mu.Lock()
+	format := fake.formats[0]
+	fake.mu.Unlock()
+	if format != "pcm_24000" {
+		t.Fatalf("output_format %q", format)
+	}
+	n := 0
+	for _, f := range down.frames() {
+		if a, ok := f.(*frames.TTSAudioFrame); ok {
+			if a.SampleRate != 12000 {
+				t.Fatalf("audio labelled %d Hz", a.SampleRate)
+			}
+			n += len(a.Data)
+		}
+	}
+	rs, _ := resample.New(24000, 12000)
+	want := len(rs.ProcessBytes(nil, make([]byte, 320))) + 2*len(rs.Flush(nil))
+	if n != want {
+		t.Fatalf("got %d bytes, want %d resampled from 24 kHz", n, want)
+	}
+}
+
 func TestElevenLabsTTS_ReconnectsAfterDrop(t *testing.T) {
 	fake := &fakeEleven{dropFirst: true}
 	url := fake.serve(t)
@@ -245,5 +283,29 @@ func TestElevenLabsTTS_HTTPStreamsChunksAndCancels(t *testing.T) {
 		if a, ok := f.(*frames.TTSAudioFrame); ok && len(a.Data) != 1280 {
 			t.Fatalf("expected 40ms chunks, got %d bytes", len(a.Data))
 		}
+	}
+}
+
+func TestElevenLabsTTS_EncodedOutputIsNotResampled(t *testing.T) {
+	encoded := []byte("ID3\x04\x00\x00\x00\x00\x00\x00\xff\xfb\x90\x00\x11\x22\x33\x44\x55\x66\x77\x88\x99\xaa\xbb\xcc")
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = w.Write(encoded)
+	}))
+	defer srv.Close()
+
+	s := NewTTSService(TTSConfig{APIKey: "k", VoiceID: "v", OutputFormat: "mp3_11025_32", HTTPURL: srv.URL})
+	rc, err := s.Synthesize(context.Background(), tts.Request{Text: "hello", Settings: s.Settings(), SampleRate: s.SampleRate()})
+	if err != nil {
+		t.Fatal(err)
+	}
+	got, err := io.ReadAll(rc)
+	_ = rc.Close()
+	if err != nil || !bytes.Equal(got, encoded) {
+		t.Fatalf("HTTP mp3 bytes = %x (err %v), want them unchanged", got, err)
+	}
+
+	ws := NewTTSService(TTSConfig{APIKey: "k", VoiceID: "v", OutputFormat: "mp3_11025_32", UseStreaming: true})
+	if got := ws.resampled("c1", encoded); !bytes.Equal(got, encoded) {
+		t.Fatalf("websocket mp3 bytes = %x, want them unchanged", got)
 	}
 }

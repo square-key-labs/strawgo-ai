@@ -108,3 +108,25 @@ func BenchmarkRedactPlainLine(b *testing.B) {
 		logger.Redact("[STT] transcript final: hello there how are you doing today, latency 120ms")
 	}
 }
+
+func TestLevelEnabledFollowsRootSetLevel(t *testing.T) {
+	root := logger.New(logger.WARN, &bytes.Buffer{}, false, "")
+	child := root.WithPrefix("c")
+	want := func(lvl logger.LogLevel, on bool) {
+		t.Helper()
+		if root.IsLevelEnabled(lvl) != on || child.IsLevelEnabled(lvl) != on {
+			t.Fatalf("level %d enabled=%v, want %v", lvl, child.IsLevelEnabled(lvl), on)
+		}
+	}
+	want(logger.INFO, false)
+	want(logger.WARN, true)
+	want(logger.LogLevel(99), false)
+	child.SetLevel(logger.DEBUG)
+	if root.GetLevel() != logger.DEBUG {
+		t.Fatalf("root level = %d", root.GetLevel())
+	}
+	want(logger.DEBUG, true)
+	want(logger.LogLevel(-1), false)
+	root.SetLevel(logger.LogLevel(99))
+	want(logger.ERROR, false)
+}

@@ -194,8 +194,9 @@ func frameGenerationID(f *frames.TTSAudioFrame) string {
 	if f.ContextID != "" {
 		return f.ContextID
 	}
-	if v, ok := f.Metadata()["context_id"].(string); ok {
-		return v
+	if !f.HasMetadata() {
+		return ""
 	}
-	return ""
+	v, _ := f.Metadata()["context_id"].(string)
+	return v
 }

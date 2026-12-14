@@ -31,6 +31,8 @@ var abbreviations = []string{
 	"a.m.", "p.m.", "e.g.", "i.e.",
 }
 
+var wordAbbreviations = []string{"Doç.", "Cad.", "r.", "godz."}
+
 type sentenceAggregator struct {
 	mode AggregationMode
 	buf  []byte
@@ -51,10 +53,13 @@ func (a *sentenceAggregator) add(text string, emit func(string)) {
 	for i < len(a.buf) {
 		r, size := utf8.DecodeRune(a.buf[i:])
 		end := i + size
-		if sentenceEnders[r] && end == len(a.buf) {
+		if sentenceEnders[r] && end == len(a.buf) && r < utf8.RuneSelf {
 			break
 		}
-		if sentenceEnders[r] && a.isBoundary(start, end, r) {
+		if sentenceEnders[r] && a.awaitsNextWord(end, r) {
+			break
+		}
+		if sentenceEnders[r] && (end == len(a.buf) || a.isBoundary(start, end, r)) {
 			if s := strings.TrimSpace(string(a.buf[start:end])); s != "" {
 				emit(s)
 			}
@@ -84,7 +89,30 @@ func (a *sentenceAggregator) isBoundary(start, end int, r rune) bool {
 			return false
 		}
 	}
+	for _, abbr := range wordAbbreviations {
+		if bytes.HasSuffix(sentence, []byte(abbr)) && wordStart(sentence[:len(sentence)-len(abbr)]) {
+			return false
+		}
+	}
+	if r == '.' && endsWithDigit(sentence[:len(sentence)-1]) {
+		word, _ := utf8.DecodeRune(bytes.TrimLeftFunc(a.buf[end:], unicode.IsSpace))
+		return !unicode.IsLower(word)
+	}
 	return true
+}
+
+func (a *sentenceAggregator) awaitsNextWord(end int, r rune) bool {
+	return r == '.' && endsWithDigit(a.buf[:end-1]) && len(bytes.TrimLeftFunc(a.buf[end:], unicode.IsSpace)) == 0
+}
+
+func wordStart(before []byte) bool {
+	prev, _ := utf8.DecodeLastRune(before)
+	return len(before) == 0 || !unicode.IsLetter(prev) && !unicode.IsDigit(prev)
+}
+
+func endsWithDigit(b []byte) bool {
+	prev, _ := utf8.DecodeLastRune(b)
+	return len(b) > 0 && unicode.IsDigit(prev)
 }
 
 func (a *sentenceAggregator) flush() string {

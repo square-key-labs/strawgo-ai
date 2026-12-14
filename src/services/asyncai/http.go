@@ -9,6 +9,7 @@ import (
 	"net/http"
 	"strings"
 
+	"github.com/square-key-labs/strawgo-ai/src/services/httpclient"
 	"github.com/square-key-labs/strawgo-ai/src/services/tts"
 )
 
@@ -30,7 +31,7 @@ func NewHTTPTTSService(config TTSConfig) *HTTPTTSService {
 	}
 	client := config.HTTPClient
 	if client == nil {
-		client = &http.Client{}
+		client = httpclient.Default()
 	}
 	s := &HTTPTTSService{apiKey: config.APIKey, version: config.Version, url: u, encoding: config.Encoding, container: config.Container, client: client}
 	c, bps := codec(config.Encoding)

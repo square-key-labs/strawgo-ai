@@ -3,6 +3,7 @@ package llmservice
 import (
 	"context"
 	"sync"
+	"sync/atomic"
 
 	"github.com/square-key-labs/strawgo-ai/src/frames"
 	"github.com/square-key-labs/strawgo-ai/src/llm"
@@ -22,17 +23,19 @@ const maxRememberedWithdrawals = 16
 
 type generation struct {
 	context   *llm.Context
+	request   *llm.Context
 	discarded bool
 	cancel    context.CancelFunc
+	cut       atomic.Bool
 }
 
 func (s *Service) pushAll(out []frames.Frame) {
 	for _, f := range out {
-		_ = s.BaseProcessor.PushFrame(f, frames.Downstream)
+		_ = s.PushFrame(f, frames.Downstream)
 	}
 }
 
-func (s *Service) beginGeneration(ctx context.Context, f *frames.LLMContextFrame) (context.Context, func(), bool) {
+func (s *Service) beginGeneration(ctx context.Context, f *frames.LLMContextFrame) (context.Context, *generation, func()) {
 	g := &s.gate
 	g.mu.Lock()
 	var superseded *llm.Context
@@ -42,13 +45,13 @@ func (s *Service) beginGeneration(ctx context.Context, f *frames.LLMContextFrame
 		}
 		s.pushAll(g.withdraw(g.spec.context))
 	}
-	gen := &generation{}
+	gen := &generation{request: f.Context}
 	if _, early := g.withdrawn[f.Context]; f.Speculation && early {
 		delete(g.withdrawn, f.Context)
 		g.mu.Unlock()
 		logger.Debug("[%s] speculative request withdrawn before it ran, skipping it", s.Name())
 		s.broadcastCancel(f.Context)
-		return ctx, func() {}, false
+		return ctx, nil, func() {}
 	}
 	if f.Speculation {
 		switch f.Context {
@@ -56,26 +59,36 @@ func (s *Service) beginGeneration(ctx context.Context, f *frames.LLMContextFrame
 			g.confirmed = nil
 		default:
 			gen.context = f.Context
-			ctx, gen.cancel = context.WithCancel(ctx)
 			g.spec = gen
 		}
 	}
+	ctx, gen.cancel = context.WithCancel(ctx)
 	g.running = gen
 	g.mu.Unlock()
+	s.inference.Store(gen)
 	if superseded != nil {
 		logger.Debug("[%s] a new inference superseded the held speculative response", s.Name())
 		s.broadcastCancel(superseded)
 	}
-	return ctx, func() {
+	return ctx, gen, func() {
 		g.mu.Lock()
 		if g.running == gen {
 			g.running = nil
 		}
 		g.mu.Unlock()
-		if gen.cancel != nil {
-			gen.cancel()
-		}
-	}, true
+		s.inference.CompareAndSwap(gen, nil)
+		gen.cancel()
+	}
+}
+
+func (s *Service) cancelInference(c *llm.Context) bool {
+	gen := s.inference.Load()
+	if gen == nil || gen.request != c {
+		return false
+	}
+	gen.cut.Store(true)
+	gen.cancel()
+	return true
 }
 
 func (s *Service) broadcastCancel(c *llm.Context) {
@@ -97,7 +110,7 @@ func (s *Service) emitGenerated(frame frames.Frame) {
 	case gen != nil && gen == g.spec:
 		g.held = append(g.held, frame)
 	default:
-		_ = s.BaseProcessor.PushFrame(frame, frames.Downstream)
+		_ = s.PushFrame(frame, frames.Downstream)
 	}
 }
 

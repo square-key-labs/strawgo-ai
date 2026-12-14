@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"net/http"
 	"net/url"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -24,7 +25,9 @@ import (
 const (
 	sarvamRealtimeSTTURL = "wss://api.sarvam.ai/speech-to-text-realtime/ws"
 
-	DefaultRealtimeModel = "saaras:v3-realtime"
+	DefaultRealtimeModel = "saaras:v4"
+
+	RealtimeExtraKeyterms = "keyterms"
 
 	defaultRealtimeLanguage   = "en-IN"
 	defaultRealtimeStreamType = "balanced"
@@ -35,6 +38,15 @@ const (
 var supportedRealtimeModels = map[string]bool{
 	"saaras:v3-realtime": true,
 	"saaras:v4":          true,
+}
+
+var errorCodeCategories = map[string]frames.ErrorCategory{
+	"invalid_subscription_key": frames.ErrorCategoryAuthentication,
+	"beta_access_required":     frames.ErrorCategoryAuthorization,
+	"invalid_model":            frames.ErrorCategoryConfiguration,
+	"invalid_request":          frames.ErrorCategoryConfiguration,
+	"rate_limit_exceeded":      frames.ErrorCategoryRateLimit,
+	"quota_exceeded":           frames.ErrorCategoryQuota,
 }
 
 var supportedRealtimeSampleRates = map[int]bool{8000: true, 16000: true}
@@ -94,6 +106,7 @@ type RealtimeSTTService struct {
 	pendingText  string
 	pendingLang  string
 	appliedModel string
+	appliedTerms []string
 }
 
 func NewRealtimeSTTService(config RealtimeSTTConfig) (*RealtimeSTTService, error) {
@@ -115,10 +128,14 @@ func NewRealtimeSTTService(config RealtimeSTTConfig) (*RealtimeSTTService, error
 	if config.Mode == "" {
 		config.Mode = defaultMode
 	}
-	s := &RealtimeSTTService{cfg: config, appliedModel: config.Model}
+	s := &RealtimeSTTService{cfg: config, appliedModel: config.Model, appliedTerms: config.Keyterms}
+	settings := frames.STTSettings{Model: config.Model, Language: mapRealtimeLanguage(config.Language)}
+	if config.Keyterms != nil {
+		settings.Extra = map[string]any{RealtimeExtraKeyterms: config.Keyterms}
+	}
 	s.Base = stt.NewStreaming("SarvamRealtimeSTT", s, stt.Options{
 		Provider:   "sarvam",
-		Settings:   frames.STTSettings{Model: config.Model, Language: mapRealtimeLanguage(config.Language)},
+		Settings:   settings,
 		SampleRate: config.SampleRate,
 	})
 	return s, nil
@@ -164,9 +181,9 @@ func (s *RealtimeSTTService) endpoint() (string, http.Header) {
 	params.Set("model", s.Settings().Model)
 	params.Set("mode", s.cfg.Mode)
 	params.Set("return_timestamps", strconv.FormatBool(s.cfg.ReturnTimestamps))
-	if s.cfg.Keyterms != nil {
-		keyterms, _ := json.Marshal(s.cfg.Keyterms)
-		params.Set("keyterms", string(keyterms))
+	if keyterms := realtimeKeyterms(s.Settings()); keyterms != nil {
+		data, _ := json.Marshal(keyterms)
+		params.Set("keyterms", string(data))
 	}
 	if s.cfg.Prompt != "" {
 		params.Set("prompt", s.cfg.Prompt)
@@ -269,22 +286,48 @@ func (s *RealtimeSTTService) ApplySettings(settings frames.STTSettings) error {
 	if session == nil {
 		return nil
 	}
+	keyterms := realtimeKeyterms(settings)
 	s.mu.Lock()
 	modelChanged := settings.Model != s.appliedModel
 	s.appliedModel = settings.Model
+	termsChanged := !slices.Equal(keyterms, s.appliedTerms) || (keyterms == nil) != (s.appliedTerms == nil)
+	s.appliedTerms = keyterms
 	s.mu.Unlock()
 	if modelChanged {
 		session.Reconnect()
 		return nil
 	}
-	return session.SendJSON(map[string]string{"event": "config.update", "language_code": s.languageCode()})
+	update := map[string]any{"event": "config.update", "language_code": s.languageCode()}
+	if termsChanged {
+		update[RealtimeExtraKeyterms] = keyterms
+	}
+	return session.SendJSON(update)
+}
+
+func realtimeKeyterms(settings frames.STTSettings) []string {
+	switch v := settings.Extra[RealtimeExtraKeyterms].(type) {
+	case []string:
+		return v
+	case []any:
+		out := make([]string, 0, len(v))
+		for _, x := range v {
+			if str, ok := x.(string); ok {
+				out = append(out, str)
+			}
+		}
+		return out
+	}
+	return nil
 }
 
 type realtimeMsg struct {
-	Event     string `json:"event"`
-	Text      string `json:"text"`
-	Language  string `json:"language"`
-	RequestID string `json:"request_id"`
+	Event      string `json:"event"`
+	IsFatal    any    `json:"is_fatal"`
+	StatusCode any    `json:"status_code"`
+	Code       any    `json:"code"`
+	Text       string `json:"text"`
+	Language   string `json:"language"`
+	RequestID  string `json:"request_id"`
 }
 
 func (s *RealtimeSTTService) onMessage(sink stt.Sink, raw []byte) {
@@ -321,8 +364,32 @@ func (s *RealtimeSTTService) onMessage(sink stt.Sink, raw []byte) {
 			sink.Transcript(stt.Transcript{Text: text, Final: true, Finalized: true, Language: s.frameLanguage(msg.Language)})
 		}
 	case "error":
-		sink.Error(&sarvamError{"realtime: " + string(raw)}, false)
+		category := errorEventCategory(&msg)
+		refused := category != frames.ErrorCategoryQuota && category.IsPermanent()
+		sink.Error(&sarvamError{msg: "realtime: " + string(raw), category: category}, refused)
+		if refused {
+			if session := s.session.Load(); session != nil {
+				go session.Close(false)
+			}
+		}
 	}
+}
+
+func errorEventCategory(msg *realtimeMsg) frames.ErrorCategory {
+	if fatal, _ := msg.IsFatal.(bool); !fatal {
+		return ""
+	}
+	if status, ok := msg.StatusCode.(float64); ok {
+		switch c := frames.ClassifyHTTPStatus(int(status)); c {
+		case frames.ErrorCategoryInvalidRequest:
+			return frames.ErrorCategoryConfiguration
+		case frames.ErrorCategoryUnknown:
+		default:
+			return c
+		}
+	}
+	code, _ := msg.Code.(string)
+	return errorCodeCategories[code]
 }
 
 func (s *RealtimeSTTService) completeUtterance(sink stt.Sink) {
@@ -347,7 +414,7 @@ func (s *RealtimeSTTService) onDisconnect(sink stt.Sink, err error) {
 	}
 	var closeErr *websocket.CloseError
 	if errors.As(err, &closeErr) && closeErr.Code == rejectedSettingsCloseCode {
-		sink.Error(&sarvamError{"realtime: connection rejected: " + closeErr.Text}, true)
+		sink.Error(&sarvamError{msg: "realtime: connection rejected: " + closeErr.Text}, true)
 		if session := s.session.Load(); session != nil {
 			go session.Close(false)
 		}

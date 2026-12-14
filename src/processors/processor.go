@@ -109,7 +109,15 @@ func (q *frameQueue) pop() (queuedFrame, bool) {
 	q.buf[q.head] = queuedFrame{}
 	q.head = (q.head + 1) % len(q.buf)
 	q.n--
+	q.shrink()
 	return f, true
+}
+
+func (q *frameQueue) shrink() {
+	if q.n == 0 && len(q.buf) > 1024 {
+		q.buf = nil
+		q.head = 0
+	}
 }
 
 func (q *frameQueue) retain(keep func(queuedFrame) bool) int {
@@ -127,6 +135,7 @@ func (q *frameQueue) retain(keep func(queuedFrame) bool) int {
 		}
 	}
 	q.n = kept
+	q.shrink()
 	return dropped
 }
 
@@ -154,7 +163,7 @@ type BaseProcessor struct {
 	sysQ         frameQueue
 	dataQ        frameQueue
 	pendingStart int
-	epoch        uint64
+	epoch        atomic.Uint64
 	epochCtx     context.Context
 	epochCancel  context.CancelFunc
 	sysWake      chan struct{}
@@ -325,7 +334,7 @@ func (p *BaseProcessor) QueueFrame(frame frames.Frame, direction frames.FrameDir
 	}
 
 	p.qmu.Lock()
-	p.dataQ.push(queuedFrame{frame: frame, direction: direction, epoch: p.epoch})
+	p.dataQ.push(queuedFrame{frame: frame, direction: direction, epoch: p.epoch.Load()})
 	p.qmu.Unlock()
 	wake(p.dataWake)
 	return nil
@@ -409,7 +418,7 @@ func (p *BaseProcessor) resetForInterruption() {
 	p.lifeMu.Unlock()
 
 	p.qmu.Lock()
-	p.epoch++
+	p.epoch.Add(1)
 	oldCancel := p.epochCancel
 	if life != nil {
 		p.epochCtx, p.epochCancel = context.WithCancel(life)
@@ -451,10 +460,7 @@ func (p *BaseProcessor) invoke(ctx context.Context, qf queuedFrame, checkEpoch b
 	}
 
 	if checkEpoch && !qf.frame.SurvivesInterruption() {
-		p.qmu.Lock()
-		stale := qf.epoch != p.epoch
-		p.qmu.Unlock()
-		if stale {
+		if qf.epoch != p.epoch.Load() {
 			return nil
 		}
 	}

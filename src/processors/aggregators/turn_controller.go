@@ -46,16 +46,22 @@ type userTurnController struct {
 }
 
 func newUserTurnController(strategies turns.UserTurnStrategies, stopTimeout time.Duration, hooks userTurnHooks) *userTurnController {
-	return &userTurnController{
-		strategies:  strategies,
+	c := &userTurnController{
 		stopTimeout: stopTimeout,
 		hooks:       hooks,
 		now:         time.Now,
 	}
+	c.setStrategies(strategies)
+	return c
 }
 
 func (c *userTurnController) setStrategies(strategies turns.UserTurnStrategies) {
 	c.strategies = strategies
+	for _, s := range strategies.StopStrategies {
+		if w, ok := s.(user_stop.Waker); ok {
+			w.SetWake(c.hooks.wake)
+		}
+	}
 }
 
 func (c *userTurnController) setMuted(muted bool) {
@@ -366,9 +372,12 @@ func (c *userTurnController) reschedule(now time.Time) {
 
 func (c *userTurnController) close() {
 	c.timerMu.Lock()
-	defer c.timerMu.Unlock()
 	c.closed = true
 	if c.timer != nil {
 		c.timer.Stop()
+	}
+	c.timerMu.Unlock()
+	for _, st := range c.strategies.StopStrategies {
+		st.Reset()
 	}
 }

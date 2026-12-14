@@ -1,8 +1,12 @@
 package vertex
 
 import (
+	"fmt"
 	"strings"
 	"testing"
+
+	"github.com/square-key-labs/strawgo-ai/src/llm"
+	"github.com/square-key-labs/strawgo-ai/src/services/gemini"
 )
 
 func TestNewLLMService_MissingProjectID(t *testing.T) {
@@ -53,5 +57,32 @@ func TestEndpoint(t *testing.T) {
 func TestDefaultModel_Constant(t *testing.T) {
 	if !strings.HasPrefix(DefaultModel, "gemini-") {
 		t.Errorf("DefaultModel = %q, expected gemini-* prefix", DefaultModel)
+	}
+}
+
+func TestThinkingDefaults(t *testing.T) {
+	creds := []byte(`{"type":"authorized_user","client_id":"id","client_secret":"secret","refresh_token":"token"}`)
+	snap := llm.Snapshot{Messages: []llm.Message{llm.User("hi")}}
+	for _, tc := range []struct {
+		name string
+		cfg  LLMConfig
+		want any
+	}{
+		{"lowest level", LLMConfig{}, map[string]any{"thinkingLevel": "low"}},
+		{"explicit setting wins", LLMConfig{Thinking: &gemini.Thinking{Level: "high"}}, map[string]any{"thinkingLevel": "high"}},
+		{"provider default kept", LLMConfig{UseProviderThinkingDefault: true}, nil},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			cfg := tc.cfg
+			cfg.ProjectID, cfg.Location, cfg.CredentialsJSON = "p", "global", creds
+			p, err := NewProvider(cfg)
+			if err != nil {
+				t.Fatal(err)
+			}
+			gen, _ := p.BuildRequest(snap, llm.Settings{Model: "gemini-4-neon"})["generationConfig"].(map[string]any)
+			if fmt.Sprint(gen["thinkingConfig"]) != fmt.Sprint(tc.want) {
+				t.Fatalf("thinkingConfig = %v, want %v", gen["thinkingConfig"], tc.want)
+			}
+		})
 	}
 }

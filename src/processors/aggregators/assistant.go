@@ -7,6 +7,7 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/square-key-labs/strawgo-ai/src/frames"
@@ -45,6 +46,7 @@ type LLMAssistantAggregator struct {
 
 	params     AssistantAggregatorParams
 	summarizer *LLMContextSummarizer
+	applied    sync.Map
 
 	depth      int
 	turnActive bool
@@ -64,6 +66,11 @@ type LLMAssistantAggregator struct {
 	userSpeaking     bool
 	pushOwed         bool
 	pushOnBotStopped bool
+	closing          bool
+	closeOwed        bool
+	resumeBlocked    bool
+	interrupts       atomic.Uint64
+	interruptsBegun  uint64
 
 	queued       map[string]*queuedContext
 	turnContexts []string
@@ -116,6 +123,10 @@ func (a *LLMAssistantAggregator) HandleFrame(ctx context.Context, frame frames.F
 		if f.kind == selfDeliveryWake {
 			return a.handleDeliveryWake(f.gen)
 		}
+		if f.kind == selfTurnInterrupted {
+			a.beginInterruption(f.gen)
+			return a.closeInterruptedTurn()
+		}
 		if f.kind == selfSummary && a.summarizer != nil {
 			if res, ok := f.payload.(SummaryResult); ok {
 				if res.Err != nil {
@@ -127,13 +138,8 @@ func (a *LLMAssistantAggregator) HandleFrame(ctx context.Context, frame frames.F
 		}
 		return nil
 	case *frames.InterruptionFrame:
-		owed := a.takeInterruptDelivery()
-		a.commit(true)
-		a.resetResponse()
-		if err := a.PushFrame(frame, direction); err != nil {
-			return err
-		}
-		return a.deliverAfterInterruption(owed)
+		a.beginInterruption(a.interrupts.Load())
+		return a.PushFrame(frame, direction)
 	case *frames.EndFrame:
 		a.commit(false)
 		a.cancelSummary()
@@ -222,7 +228,9 @@ func (a *LLMAssistantAggregator) HandleFrame(ctx context.Context, frame frames.F
 	case *frames.LLMRunFrame:
 		return a.PushContextFrame(frames.Upstream)
 	case *frames.LLMMessagesAppendFrame:
-		a.applyMessagesFrame(frame)
+		if _, done := a.applied.LoadAndDelete(f); !done {
+			a.applyMessagesFrame(frame)
+		}
 		if f.RunLLM {
 			a.pushOwed = true
 		}
@@ -291,6 +299,56 @@ func (a *LLMAssistantAggregator) HandleFrame(ctx context.Context, frame frames.F
 	return a.PushFrame(frame, direction)
 }
 
+func (a *LLMAssistantAggregator) QueueFrame(frame frames.Frame, direction frames.FrameDirection) error {
+	if f, ok := frame.(*frames.TTSTextFrame); ok && direction == frames.Downstream && f.AppendToContext {
+		f.SetSurvivesInterruption(true)
+	}
+	if _, ok := frame.(*frames.InterruptionFrame); ok {
+		gen := a.interrupts.Add(1)
+		if err := a.BaseProcessor.QueueFrame(frame, direction); err != nil {
+			return err
+		}
+		return a.BaseProcessor.QueueFrame(newSelfFrame(selfTurnInterrupted, gen, nil), frames.Downstream)
+	}
+	return a.BaseProcessor.QueueFrame(frame, direction)
+}
+
+func (a *LLMAssistantAggregator) beginInterruption(gen uint64) {
+	if gen <= a.interruptsBegun {
+		return
+	}
+	a.interruptsBegun = gen
+	a.closeOwed = a.takeInterruptDelivery() || a.closeOwed
+	if a.turnActive {
+		a.closing = true
+		a.resumeBlocked = a.resumeBlocked || a.pushOwed || a.pushOnBotStopped
+		a.resetForInterruption()
+		return
+	}
+	a.commit(true)
+	a.resetResponse()
+}
+
+func (a *LLMAssistantAggregator) closeInterruptedTurn() error {
+	owed := a.closeOwed
+	a.closeOwed = false
+	if a.closing {
+		a.commit(true)
+		clear(a.queued)
+	}
+	return a.deliverAfterInterruption(owed)
+}
+
+func (a *LLMAssistantAggregator) resetForInterruption() {
+	a.depth = 0
+	a.thinking = false
+	a.thoughtAppend = false
+	a.thoughtText.Reset()
+	a.pushOwed = false
+	a.pushOnBotStopped = false
+	a.clearOwedDelivery()
+}
+
 func (a *LLMAssistantAggregator) startTurn(fromTTS bool) {
 	if a.turnActive {
 		return
@@ -301,21 +359,18 @@ func (a *LLMAssistantAggregator) startTurn(fromTTS bool) {
 }
 
 func (a *LLMAssistantAggregator) resetResponse() {
-	a.depth = 0
+	a.resetForInterruption()
 	a.llmText.Reset()
 	a.ttsText.Reset()
-	a.thinking = false
-	a.thoughtAppend = false
-	a.thoughtText.Reset()
-	a.pushOwed = false
-	a.pushOnBotStopped = false
-	a.clearOwedDelivery()
 	a.turnContexts = nil
 	a.resume = nil
 	clear(a.queued)
 }
 
 func (a *LLMAssistantAggregator) commit(interrupted bool) {
+	interrupted = interrupted || a.closing
+	resumeBlocked := a.resumeBlocked || a.pushOwed || a.pushOnBotStopped
+	a.closing, a.resumeBlocked = false, false
 	if !a.turnActive {
 		if interrupted {
 			a.restorePending()
@@ -351,7 +406,7 @@ func (a *LLMAssistantAggregator) commit(interrupted bool) {
 		}
 		a.requestSummary(false)
 	}
-	if interrupted && resumable && !a.pushOwed && !a.pushOnBotStopped {
+	if interrupted && resumable && !resumeBlocked {
 		a.rememberInterrupted(chunks, spoken, message, base)
 	}
 	if a.params.OnAssistantTurnStopped != nil {
@@ -557,6 +612,7 @@ func (a *LLMAssistantAggregator) cancelSummary() {
 func (a *LLMAssistantAggregator) Reset() error {
 	a.resetResponse()
 	a.turnActive = false
+	a.closing, a.closeOwed, a.resumeBlocked = false, false, false
 	return a.LLMContextAggregator.Reset()
 }
 

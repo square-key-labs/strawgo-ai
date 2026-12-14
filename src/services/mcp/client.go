@@ -9,6 +9,8 @@ import (
 	"net"
 	"net/http"
 	"os/exec"
+	"slices"
+	"sort"
 	"strings"
 	"sync"
 	"time"
@@ -23,6 +25,7 @@ const (
 	DefaultConnectTimeout = 30 * time.Second
 	DefaultCallTimeout    = 60 * time.Second
 	maxErrorDetail        = 200
+	maxInlinedNodes       = 100_000
 	fallbackResult        = "Sorry, could not call the mcp tool"
 )
 
@@ -437,6 +440,22 @@ func (c *Client) convert(tool *sdk.Tool) (llm.FunctionSchema, error) {
 		}
 		required = kept
 	}
+	if defs, _ := schema["$defs"].(map[string]any); len(defs) > 0 {
+		in := &inliner{defs: defs, recursive: map[string]bool{}}
+		inlined, err := in.inline(properties, nil)
+		if err != nil {
+			return llm.FunctionSchema{}, fmt.Errorf("tool %q: %w", tool.Name, err)
+		}
+		properties, _ = inlined.(map[string]any)
+		if len(in.recursive) > 0 {
+			refs := make([]string, 0, len(in.recursive))
+			for ref := range in.recursive {
+				refs = append(refs, ref)
+			}
+			sort.Strings(refs)
+			logger.Warn("[MCP] Tool %q has a recursive schema (%s); any value is accepted where it recurses", tool.Name, strings.Join(refs, ", "))
+		}
+	}
 	if properties == nil {
 		properties = map[string]any{}
 	}
@@ -446,6 +465,77 @@ func (c *Client) convert(tool *sdk.Tool) (llm.FunctionSchema, error) {
 		Properties:  properties,
 		Required:    required,
 	}, nil
+}
+
+type inliner struct {
+	defs      map[string]any
+	recursive map[string]bool
+	nodes     int
+}
+
+func (in *inliner) inline(node any, expanding []string) (any, error) {
+	switch v := node.(type) {
+	case []any:
+		if err := in.count(); err != nil {
+			return nil, err
+		}
+		out := make([]any, len(v))
+		for i, item := range v {
+			x, err := in.inline(item, expanding)
+			if err != nil {
+				return nil, err
+			}
+			out[i] = x
+		}
+		return out, nil
+	case map[string]any:
+		if err := in.count(); err != nil {
+			return nil, err
+		}
+		ref, _ := v["$ref"].(string)
+		isRef := strings.HasPrefix(ref, "#/$defs/")
+		out := make(map[string]any, len(v))
+		for k, item := range v {
+			if isRef && k == "$ref" {
+				continue
+			}
+			x, err := in.inline(item, expanding)
+			if err != nil {
+				return nil, err
+			}
+			out[k] = x
+		}
+		if !isRef {
+			return out, nil
+		}
+		if slices.Contains(expanding, ref) {
+			in.recursive[ref] = true
+			return out, nil
+		}
+		target, ok := in.defs[strings.TrimPrefix(ref, "#/$defs/")].(map[string]any)
+		if !ok {
+			out["$ref"] = ref
+			return out, nil
+		}
+		x, err := in.inline(target, append(expanding[:len(expanding):len(expanding)], ref))
+		if err != nil {
+			return nil, err
+		}
+		merged := x.(map[string]any)
+		for k, item := range out {
+			merged[k] = item
+		}
+		return merged, nil
+	}
+	return node, nil
+}
+
+func (in *inliner) count() error {
+	in.nodes++
+	if in.nodes > maxInlinedNodes {
+		return fmt.Errorf("inlining $defs exceeds %d schema nodes", maxInlinedNodes)
+	}
+	return nil
 }
 
 func schemaMap(v any) (map[string]any, error) {
@@ -509,14 +599,14 @@ func (c *Client) CallTool(ctx context.Context, name string, arguments map[string
 	case text != "":
 		value = text
 	}
-	if filter := c.outputFilters[name]; filter != nil {
+	filter := c.outputFilters[name]
+	if filter != nil && !res.IsError {
 		filtered, ferr := filter(value)
 		if ferr != nil {
 			logger.Error("[MCP] Output filter for %q failed: %v", name, ferr)
-			value = nil
-		} else {
-			value = filtered
+			filtered = fallbackResult
 		}
+		return filtered, nil
 	}
 	if isEmpty(value) {
 		value = fallbackResult

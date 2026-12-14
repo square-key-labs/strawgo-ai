@@ -7,6 +7,7 @@ import (
 	"os"
 	"strings"
 	"sync"
+	"sync/atomic"
 )
 
 // LogLevel represents the severity level of a log message
@@ -43,14 +44,12 @@ var (
 // Child loggers created via WithPrefix share the parent's level state
 // through a pointer, so SetLevel on the parent propagates to children.
 type Logger struct {
-	parent        *Logger      // nil for root loggers, set for WithPrefix children
-	mu            sync.RWMutex // protects level + enabledLevels on root loggers
-	level         LogLevel
-	output        io.Writer
-	enableColors  bool
-	prefix        string
-	stdLogger     *log.Logger
-	enabledLevels map[LogLevel]bool
+	parent       *Logger // nil for root loggers, set for WithPrefix children
+	level        atomic.Int64
+	output       io.Writer
+	enableColors bool
+	prefix       string
+	stdLogger    *log.Logger
 }
 
 var (
@@ -89,19 +88,12 @@ func Init() {
 // New creates a new Logger instance
 func New(level LogLevel, output io.Writer, enableColors bool, prefix string) *Logger {
 	l := &Logger{
-		level:         level,
-		output:        output,
-		enableColors:  enableColors,
-		prefix:        prefix,
-		stdLogger:     log.New(output, "", log.LstdFlags),
-		enabledLevels: make(map[LogLevel]bool),
+		output:       output,
+		enableColors: enableColors,
+		prefix:       prefix,
+		stdLogger:    log.New(output, "", log.LstdFlags),
 	}
-
-	// Enable all levels >= configured level
-	for lvl := DEBUG; lvl <= ERROR; lvl++ {
-		l.enabledLevels[lvl] = lvl >= level
-	}
-
+	l.level.Store(int64(level))
 	return l
 }
 
@@ -109,29 +101,17 @@ func New(level LogLevel, output io.Writer, enableColors bool, prefix string) *Lo
 // If this logger was created via WithPrefix, SetLevel updates the root logger
 // so all sibling prefixed loggers also see the change.
 func (l *Logger) SetLevel(level LogLevel) {
-	root := l.root()
-	root.mu.Lock()
-	defer root.mu.Unlock()
-	root.level = level
-	for lvl := DEBUG; lvl <= ERROR; lvl++ {
-		root.enabledLevels[lvl] = lvl >= level
-	}
+	l.root().level.Store(int64(level))
 }
 
 // GetLevel returns the current log level.
 func (l *Logger) GetLevel() LogLevel {
-	root := l.root()
-	root.mu.RLock()
-	defer root.mu.RUnlock()
-	return root.level
+	return LogLevel(l.root().level.Load())
 }
 
 // IsLevelEnabled checks if a specific log level is enabled.
 func (l *Logger) IsLevelEnabled(level LogLevel) bool {
-	root := l.root()
-	root.mu.RLock()
-	defer root.mu.RUnlock()
-	return root.enabledLevels[level]
+	return level >= DEBUG && level <= ERROR && int64(level) >= l.root().level.Load()
 }
 
 func (l *Logger) log(level LogLevel, format string, args ...interface{}) {
@@ -187,13 +167,11 @@ func (l *Logger) Error(format string, args ...interface{}) {
 func (l *Logger) WithPrefix(prefix string) *Logger {
 	root := l.root()
 	return &Logger{
-		parent:        root,
-		level:         root.level,
-		output:        root.output,
-		enableColors:  root.enableColors,
-		prefix:        prefix,
-		stdLogger:     root.stdLogger,
-		enabledLevels: root.enabledLevels, // shared with root — all access goes through root.mu
+		parent:       root,
+		output:       root.output,
+		enableColors: root.enableColors,
+		prefix:       prefix,
+		stdLogger:    root.stdLogger,
 	}
 }
 

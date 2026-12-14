@@ -46,6 +46,7 @@ type LiveConfig struct {
 
 	ContextWindowCompression bool
 	CompressionTriggerTokens int
+	Thinking                 *Thinking
 }
 
 type LiveService struct {
@@ -62,6 +63,7 @@ type LiveService struct {
 	tools             llm.Tools
 	llmCtx            *llm.Context
 	contextSent       bool
+	contentAwaiting   bool
 	resumeHandle      string
 	suppress          bool
 	userText          strings.Builder
@@ -141,6 +143,7 @@ func (s *LiveService) restart() {
 	s.mu.Lock()
 	s.resumeHandle = ""
 	s.contextSent = false
+	s.contentAwaiting = false
 	s.mu.Unlock()
 	s.out.Interrupt()
 	s.socket.Reconnect()
@@ -176,6 +179,7 @@ func (s *LiveService) HandleFrame(ctx context.Context, frame frames.Frame, direc
 		if s.out.Responding() {
 			s.suppress = true
 		}
+		s.contentAwaiting = false
 		s.mu.Unlock()
 		s.out.Interrupt()
 	case *frames.UserStartedSpeakingFrame:
@@ -194,11 +198,11 @@ func (s *LiveService) HandleFrame(ctx context.Context, frame frames.Frame, direc
 		return s.sendAudio(f)
 	case *frames.LLMContextFrame:
 		if f.Context != nil {
-			s.handleContext(f.Context)
+			s.handleContext(f.Context, direction)
 		}
 		return nil
 	case *frames.LLMMessagesAppendFrame:
-		s.appendMessages(f.Messages, f.RunLLM)
+		s.appendMessages(f.Messages)
 	case *frames.LLMSetToolsFrame:
 		s.mu.Lock()
 		s.tools = f.Tools
@@ -244,6 +248,7 @@ func (s *LiveService) onDisconnect(error) {
 	s.mu.Lock()
 	if s.resumeHandle == "" {
 		s.contextSent = false
+		s.contentAwaiting = false
 	}
 	s.mu.Unlock()
 }
@@ -258,6 +263,9 @@ func (s *LiveService) setupMessage() map[string]any {
 		gen["speechConfig"] = map[string]any{
 			"voiceConfig": map[string]any{"prebuiltVoiceConfig": map[string]any{"voiceName": s.cfg.Voice}},
 		}
+	}
+	if tc := s.thinkingConfig(); len(tc) > 0 {
+		gen["thinkingConfig"] = tc
 	}
 	setup := map[string]any{
 		"model":                    modelPath(s.cfg.Model),
@@ -307,15 +315,36 @@ func (s *LiveService) modelVersion() (major, minor int, ok bool) {
 	return major, minor, true
 }
 
-func (s *LiveService) isGemini3() bool {
+func (s *LiveService) usesGemini3Protocol() bool {
 	major, _, ok := s.modelVersion()
-	return ok && major == 3
+	return ok && major >= 3
 }
 
 func (s *LiveService) declaresBlockingTools() bool {
 	major, minor, ok := s.modelVersion()
 	atLeast38 := ok && (major > 3 || major == 3 && minor >= 8)
 	return atLeast38 && !strings.Contains(s.cfg.Model, "thinking")
+}
+
+func (s *LiveService) thinkingConfig() map[string]any {
+	tc := map[string]any{}
+	if th := s.cfg.Thinking; th != nil {
+		if th.Budget != nil {
+			tc["thinkingBudget"] = *th.Budget
+		}
+		if th.Level != "" {
+			tc["thinkingLevel"] = th.Level
+		}
+		if th.IncludeThoughts {
+			tc["includeThoughts"] = true
+		}
+	}
+	major, minor, ok := s.modelVersion()
+	reasonsInBackground := strings.Contains(s.cfg.Model, "thinking") && ok && (major > 3 || major == 3 && minor >= 8)
+	if _, set := tc["thinkingLevel"]; !set && reasonsInBackground {
+		tc["thinkingLevel"] = "LOW"
+	}
+	return tc
 }
 
 func markBlocking(tools []map[string]any) {
@@ -328,8 +357,12 @@ func markBlocking(tools []map[string]any) {
 }
 
 func (s *LiveService) sendTurn(turns []Content, complete bool) {
-	s.send(map[string]any{"clientContent": map[string]any{"turns": turns, "turnComplete": complete}})
-	if complete && s.isGemini3() {
+	content := map[string]any{"turnComplete": complete}
+	if len(turns) > 0 {
+		content["turns"] = turns
+	}
+	s.send(map[string]any{"clientContent": content})
+	if complete && s.usesGemini3Protocol() {
 		s.send(map[string]any{"realtimeInput": map[string]any{"text": " "}})
 	}
 }
@@ -352,8 +385,8 @@ func (s *LiveService) audioPrefix(f *frames.AudioFrame) string {
 		rate = DefaultLiveInputSampleRate
 	}
 	codec := "linear16"
-	if meta := f.Metadata(); meta != nil {
-		if raw, ok := meta["codec"].(string); ok {
+	if f.HasMetadata() {
+		if raw, ok := f.Metadata()["codec"].(string); ok {
 			switch strings.ToLower(strings.TrimSpace(raw)) {
 			case "mulaw", "ulaw", "pcmu":
 				codec = "mulaw"
@@ -378,7 +411,7 @@ func (s *LiveService) audioPrefix(f *frames.AudioFrame) string {
 	return s.inPrefix
 }
 
-func (s *LiveService) handleContext(c *llm.Context) {
+func (s *LiveService) handleContext(c *llm.Context, direction frames.FrameDirection) {
 	snapshot := c.Snapshot()
 	system, _ := s.conv.ConvertMessages(snapshot.Messages, "")
 	s.mu.Lock()
@@ -404,6 +437,16 @@ func (s *LiveService) handleContext(c *llm.Context) {
 			s.sendContext()
 		}
 		return
+	}
+	s.mu.Lock()
+	complete := direction == frames.Upstream && s.contentAwaiting
+	if complete {
+		s.contentAwaiting = false
+	}
+	s.mu.Unlock()
+	if complete {
+		s.out.MarkRequest()
+		s.sendTurn(nil, true)
 	}
 	for _, m := range snapshot.Messages {
 		for _, p := range m.Parts {
@@ -435,18 +478,22 @@ func (s *LiveService) sendContext() {
 	s.sendTurn(contents, complete)
 }
 
-func (s *LiveService) appendMessages(msgs []llm.Message, run bool) {
-	if !s.socket.Ready() {
-		return
+func (s *LiveService) appendMessages(msgs []llm.Message) {
+	var turns []Content
+	for _, m := range msgs {
+		if text := m.Text(); text != "" {
+			turns = append(turns, Content{Role: "user", Parts: []wirePart{{Text: text}}})
+		}
 	}
-	_, contents := s.conv.ConvertMessages(msgs, "")
-	if len(contents) == 0 {
-		return
+	s.mu.Lock()
+	ready := s.llmCtx != nil && s.contextSent && s.socket.Ready()
+	if ready && len(turns) > 0 {
+		s.contentAwaiting = true
 	}
-	if run {
-		s.out.MarkRequest()
+	s.mu.Unlock()
+	if ready && len(turns) > 0 {
+		s.sendTurn(turns, false)
 	}
-	s.sendTurn(contents, run)
 }
 
 func (s *LiveService) deliverResult(id, name, content string) {

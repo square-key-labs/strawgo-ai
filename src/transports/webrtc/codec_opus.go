@@ -6,6 +6,7 @@ import (
 	"encoding/binary"
 
 	pwebrtc "github.com/pion/webrtc/v4"
+	pcmpkg "github.com/square-key-labs/strawgo-ai/src/audio/pcm"
 	"gopkg.in/hraban/opus.v2"
 )
 
@@ -88,8 +89,5 @@ func (d *opusDecoder) Decode(dst, payload []byte) ([]byte, error) {
 	if err != nil {
 		return dst, err
 	}
-	for _, s := range d.pcm[:n] {
-		dst = binary.LittleEndian.AppendUint16(dst, uint16(s))
-	}
-	return dst, nil
+	return pcmpkg.FromInt16(dst, d.pcm[:n]), nil
 }

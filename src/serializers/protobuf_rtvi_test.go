@@ -1,13 +1,16 @@
 package serializers
 
 import (
+	"context"
 	"encoding/base64"
+	"sync"
 	"testing"
 	"time"
 
 	"google.golang.org/protobuf/encoding/protowire"
 
 	"github.com/square-key-labs/strawgo-ai/src/frames"
+	"github.com/square-key-labs/strawgo-ai/src/processors"
 )
 
 func pbRoundTrip(t *testing.T, s *ProtobufFrameSerializer, f frames.Frame) frames.Frame {
@@ -127,52 +130,70 @@ func rtviIn(t *testing.T, s *RTVIClientSerializer, typ string, data map[string]a
 	return f
 }
 
-func TestRTVIClientDeserialize(t *testing.T) {
-	s := NewRTVIClientSerializer()
-	checks := []struct {
-		typ  string
-		data map[string]any
-		ok   func(frames.Frame) bool
-	}{
-		{"bot-llm-started", nil, func(f frames.Frame) bool { _, ok := f.(*frames.LLMFullResponseStartFrame); return ok }},
-		{"bot-llm-text", map[string]any{"text": "hey"}, func(f frames.Frame) bool { x, ok := f.(*frames.LLMTextFrame); return ok && x.Text == "hey" }},
-		{"bot-llm-stopped", nil, func(f frames.Frame) bool { _, ok := f.(*frames.LLMFullResponseEndFrame); return ok }},
-		{"bot-llm-marker", map[string]any{"raw": "r", "text": "t", "kind": "k", "markers": []any{"a", "b"}}, func(f frames.Frame) bool {
-			x, ok := f.(*frames.LLMMarkerResponseFrame)
-			return ok && x.Raw == "r" && x.Marker == "t" && x.Kind == "k" && len(x.Markers) == 2
-		}},
-		{"bot-tts-text", map[string]any{"text": "spoken"}, func(f frames.Frame) bool { x, ok := f.(*frames.TTSTextFrame); return ok && x.Text == "spoken" }},
-		{"bot-started-speaking", nil, func(f frames.Frame) bool { _, ok := f.(*frames.BotStartedSpeakingFrame); return ok }},
-		{"bot-stopped-speaking", nil, func(f frames.Frame) bool { _, ok := f.(*frames.BotStoppedSpeakingFrame); return ok }},
-		{"bot-interrupted", nil, func(f frames.Frame) bool { _, ok := f.(*frames.InterruptionFrame); return ok }},
-		{"llm-function-call-in-progress", map[string]any{"tool_call_id": "c1", "function_name": "fn", "arguments": map[string]any{"x": 1.0}}, func(f frames.Frame) bool {
-			x, ok := f.(*frames.FunctionCallInProgressFrame)
-			return ok && x.ToolCallID == "c1" && x.FunctionName == "fn" && x.Arguments["x"] == 1.0
-		}},
-		{"llm-function-call-stopped", map[string]any{"tool_call_id": "c1", "function_name": "fn", "result": "r"}, func(f frames.Frame) bool {
-			x, ok := f.(*frames.FunctionCallResultFrame)
-			return ok && x.ToolCallID == "c1" && x.Result == "r"
-		}},
-		{"llm-function-call-stopped", map[string]any{"tool_call_id": "c2", "cancelled": true}, func(f frames.Frame) bool {
-			x, ok := f.(*frames.FunctionCallCancelFrame)
-			return ok && x.ToolCallID == "c2"
-		}},
-		{"user-transcription", map[string]any{"text": "hi", "user_id": "u", "final": true, "timestamp": "2026-01-01T00:00:00Z"}, func(f frames.Frame) bool {
-			x, ok := f.(*frames.TranscriptionFrame)
-			return ok && x.Text == "hi" && x.Metadata()["user_id"] == "u" && x.Timestamp.Year() == 2026
-		}},
-		{"user-transcription", map[string]any{"text": "h", "user_id": "u", "final": false}, func(f frames.Frame) bool {
-			x, ok := f.(*frames.InterimTranscriptionFrame)
-			return ok && x.Text == "h" && x.UserID == "u"
-		}},
+type busyRecorder struct {
+	*processors.BaseProcessor
+	mu      sync.Mutex
+	got     []string
+	release chan struct{}
+	done    chan struct{}
+	want    int
+}
+
+func (r *busyRecorder) HandleFrame(ctx context.Context, f frames.Frame, d frames.FrameDirection) error {
+	if !frames.IsSystem(f) {
+		<-r.release
 	}
-	for _, c := range checks {
-		if f := rtviIn(t, s, c.typ, c.data); !c.ok(f) {
-			t.Fatalf("%s %v -> %#v", c.typ, c.data, f)
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if m, ok := f.(*frames.InputTransportMessageFrame); ok {
+		r.got = append(r.got, m.Message.(map[string]any)["type"].(string))
+	} else {
+		r.got = append(r.got, f.Name())
+	}
+	if len(r.got) == r.want {
+		close(r.done)
+	}
+	return nil
+}
+
+func TestRTVIClientHandsBotMessagesOverInOrder(t *testing.T) {
+	s := NewRTVIClientSerializer()
+	sent := []string{"bot-ready", "bot-llm-started", "bot-llm-text", "bot-started-speaking", "bot-interrupted", "user-transcription", "metrics"}
+	r := &busyRecorder{release: make(chan struct{}), done: make(chan struct{}), want: len(sent)}
+	r.BaseProcessor = processors.NewBaseProcessor("recorder", r)
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	if err := r.Start(ctx); err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = r.Stop() }()
+	for _, typ := range sent {
+		f := rtviIn(t, s, typ, map[string]any{"text": "x"})
+		m, ok := f.(*frames.InputTransportMessageFrame)
+		if !ok {
+			t.Fatalf("%s -> %T, want the bot's raw message", typ, f)
+		}
+		if msg := m.Message.(map[string]any); msg["label"] != "rtvi-ai" || msg["data"].(map[string]any)["text"] != "x" {
+			t.Fatalf("%s message = %v", typ, msg)
+		}
+		if err := r.QueueFrame(f, frames.Downstream); err != nil {
+			t.Fatal(err)
 		}
 	}
-	if f := rtviIn(t, s, "unknown", nil); f != nil {
-		t.Fatalf("unknown type -> %#v", f)
+	close(r.release)
+	select {
+	case <-r.done:
+	case <-time.After(2 * time.Second):
+		r.mu.Lock()
+		defer r.mu.Unlock()
+		t.Fatalf("received %v, want %v", r.got, sent)
+	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	for i := range sent {
+		if r.got[i] != sent[i] {
+			t.Fatalf("received %v, want %v", r.got, sent)
+		}
 	}
 	f, err := s.Deserialize(Text(`{"label":"other","type":"bot-llm-text"}`))
 	if f != nil || err != nil {

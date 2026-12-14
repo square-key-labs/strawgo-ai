@@ -125,7 +125,7 @@ Each strategy's texts are fields you can change: `Instruction` (the guidance pla
 
 ## Delivery, interruptions and cancellation
 
-The `delegate` function is an ordinary function on the frontend. Set its options with `WithDelegateOptions`; the default is `llm.FunctionOptions{CancellableByLLM: true}`.
+The `delegate` function is a tool of the frontend's pairing extension, run like a registered function. A delegation that is not cancelled on interruption is background work, so while it runs the user aggregator's [waiting timeout](../reference/aggregators.md#idle-detection) applies instead of the idle one, and [wait reassurance](../reference/turns.md#wait-reassurance) can keep the caller company. Set its options with `WithDelegateOptions`; the default is `llm.FunctionOptions{CancellableByLLM: true}`.
 
 | Situation | What happens |
 | --- | --- |
@@ -157,7 +157,7 @@ Turn off the immediate acknowledgement with `WithRespondOnDelegate(false)` when 
 
 ## Prompts
 
-`New` appends `FrontendPairingInstruction` to the frontend's system instruction with `AppendSystemInstruction`, and adds the `delegate` tool with `AddBuiltinTool`. Neither changes the frontend's settings or the context's tool list, so `LLMSetToolsFrame` and `LLMUpdateSettingsFrame` keep them. The pairing instruction tells the model when to delegate, to speak as one assistant, to acknowledge briefly, and to relay each backend answer once. Your own system prompt should say, in plain words, what the backend is for.
+`New` attaches a pairing [extension](../reference/llm.md#extensions) to the frontend that adds `FrontendPairingInstruction` to its system instruction and the `delegate` tool to each request. Neither changes the frontend's settings or the context's tool list, so `LLMSetToolsFrame` and `LLMUpdateSettingsFrame` keep them. The pairing instruction tells the model when to delegate, to speak as one assistant, to acknowledge briefly, and to relay each backend answer once. Your own system prompt should say, in plain words, what the backend is for.
 
 Replace the pairing instruction with `WithFrontendPairingInstruction`. In your text, `{strategy}` is replaced by the strategy's guidance and `{stop}` by `StopInstruction` (or by nothing when the model cannot cancel). `w.FrontendInstruction()` returns the final text.
 

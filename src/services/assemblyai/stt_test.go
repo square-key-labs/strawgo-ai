@@ -70,12 +70,13 @@ func waitFor(t *testing.T, what string, cond func() bool) {
 }
 
 type fakeAssembly struct {
-	mu       sync.Mutex
-	auth     string
-	query    string
-	binary   []int
-	texts    []string
-	onBinary func(conn *websocket.Conn, n int)
+	mu         sync.Mutex
+	auth       string
+	query      string
+	binary     []int
+	texts      []string
+	onBinary   func(conn *websocket.Conn, n int)
+	forceReply string
 }
 
 func (f *fakeAssembly) snapshot() ([]int, []string) {
@@ -114,7 +115,11 @@ func (f *fakeAssembly) serve(t *testing.T) string {
 				f.onBinary(conn, n)
 			}
 			if strings.Contains(string(data), "ForceEndpoint") {
-				_ = conn.WriteMessage(websocket.TextMessage, []byte(`{"type":"Turn","transcript":"hello world","end_of_turn":true,"turn_is_formatted":true}`))
+				reply := f.forceReply
+				if reply == "" {
+					reply = `{"type":"Turn","transcript":"hello world","end_of_turn":true,"turn_is_formatted":true}`
+				}
+				_ = conn.WriteMessage(websocket.TextMessage, []byte(reply))
 			}
 			if strings.Contains(string(data), "Terminate") {
 				_ = conn.WriteMessage(websocket.TextMessage, []byte(`{"type":"Termination","audio_duration_seconds":1,"session_duration_seconds":1}`))
@@ -234,4 +239,113 @@ func TestAssemblyAI_ConnectionFailureReportsError(t *testing.T) {
 		}
 		return false
 	})
+}
+
+func TestAssemblyAI_ManualTurnModeByDefault(t *testing.T) {
+	cases := []struct {
+		name string
+		cfg  STTConfig
+		want string
+	}{
+		{"default model with VAD endpoint", STTConfig{}, "mode=manual"},
+		{"preset kept", STTConfig{Mode: "balanced"}, "mode=balanced"},
+		{"no VAD endpoint", STTConfig{DisableVADEndpoint: true}, ""},
+		{"model without manual mode", STTConfig{Model: "universal-3-6-pro"}, ""},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			u, _ := NewSTTService(tc.cfg).endpoint()
+			if tc.want == "" && strings.Contains(u, "mode=") {
+				t.Fatalf("mode sent: %s", u)
+			}
+			if tc.want != "" && !strings.Contains(u, tc.want) {
+				t.Fatalf("want %s in %s", tc.want, u)
+			}
+		})
+	}
+	if DefaultModel != "assemblyai-stt-3-7-realtime-agent" {
+		t.Fatalf("default model %q", DefaultModel)
+	}
+}
+
+func TestAssemblyAI_EmptyForcedFinalConfirmsFinalization(t *testing.T) {
+	fake := &fakeAssembly{forceReply: `{"type":"Turn","transcript":"","end_of_turn":true,"turn_is_formatted":true}`}
+	url := fake.serve(t)
+	s := NewSTTService(STTConfig{APIKey: "k", SampleRate: 16000, BaseURL: url})
+	down := wire(t, s)
+	_ = s.QueueFrame(frames.NewStartFrame(), frames.Downstream)
+	_ = s.QueueFrame(frames.NewVADUserStartedSpeakingFrame(0.2), frames.Downstream)
+	_ = s.QueueFrame(frames.NewAudioFrame(make([]byte, 1600), 16000, 1), frames.Downstream)
+	waitFor(t, "audio", func() bool { b, _ := fake.snapshot(); return len(b) == 1 })
+	_ = s.QueueFrame(frames.NewVADUserStoppedSpeakingFrame(0), frames.Downstream)
+	waitFor(t, "finalized", func() bool {
+		for _, f := range down.frames() {
+			if _, ok := f.(*frames.TranscriptionFinalizedFrame); ok {
+				return true
+			}
+		}
+		return false
+	})
+}
+
+func TestAssemblyAI_ShortTailStaysBufferedAndIsPaddedOnDisconnect(t *testing.T) {
+	fake := &fakeAssembly{}
+	url := fake.serve(t)
+	s := NewSTTService(STTConfig{APIKey: "k", SampleRate: 16000, BaseURL: url})
+	down := wire(t, s)
+	_ = s.QueueFrame(frames.NewStartFrame(), frames.Downstream)
+	_ = s.QueueFrame(frames.NewVADUserStartedSpeakingFrame(0.2), frames.Downstream)
+	_ = s.QueueFrame(frames.NewAudioFrame(make([]byte, 320), 16000, 1), frames.Downstream)
+	waitFor(t, "audio forwarded", func() bool {
+		for _, f := range down.frames() {
+			if _, ok := f.(*frames.AudioFrame); ok {
+				return true
+			}
+		}
+		return false
+	})
+	_ = s.QueueFrame(frames.NewVADUserStoppedSpeakingFrame(0), frames.Downstream)
+	waitFor(t, "force endpoint", func() bool { _, texts := fake.snapshot(); return len(texts) == 1 })
+	if b, _ := fake.snapshot(); len(b) != 0 {
+		t.Fatalf("a tail under 20 ms was sent: %v", b)
+	}
+	_ = s.QueueFrame(frames.NewEndFrame(), frames.Downstream)
+	waitFor(t, "terminate", func() bool { _, texts := fake.snapshot(); return len(texts) == 2 })
+	if b, _ := fake.snapshot(); len(b) != 1 || b[0] != 640 {
+		t.Fatalf("tail on disconnect = %v, want one 640-byte chunk", b)
+	}
+}
+
+func TestAssemblyAI_ErrorMessageIsCategorizedByCode(t *testing.T) {
+	fake := &fakeAssembly{onBinary: func(conn *websocket.Conn, n int) {
+		if n == 1 {
+			_ = conn.WriteMessage(websocket.TextMessage, []byte(`{"type":"Error","error_code":3009,"error":"Too many concurrent sessions"}`))
+		}
+	}}
+	url := fake.serve(t)
+	s := NewSTTService(STTConfig{APIKey: "k", SampleRate: 16000, BaseURL: url})
+	ctx, cancel := context.WithCancel(context.Background())
+	up := newCollector("up")
+	up.Link(s)
+	_ = up.Start(ctx)
+	_ = s.Start(ctx)
+	t.Cleanup(func() { _ = s.Stop(); _ = up.Stop(); cancel() })
+	_ = s.QueueFrame(frames.NewStartFrame(), frames.Downstream)
+	_ = s.QueueFrame(frames.NewAudioFrame(make([]byte, 1600), 16000, 1), frames.Downstream)
+	var got *frames.ErrorFrame
+	waitFor(t, "error frame", func() bool {
+		for _, f := range up.frames() {
+			if ef, ok := f.(*frames.ErrorFrame); ok {
+				got = ef
+				return true
+			}
+		}
+		return false
+	})
+	if got.Category != frames.ErrorCategoryRateLimit || got.Fatal {
+		t.Fatalf("category = %q fatal = %v, want rate_limit non-fatal", got.Category, got.Fatal)
+	}
+	if !strings.Contains(got.Error.Error(), "[3009]: Too many concurrent sessions") {
+		t.Fatalf("error = %v", got.Error)
+	}
 }

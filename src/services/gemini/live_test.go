@@ -403,6 +403,18 @@ func TestLiveServiceConnectURLAndHeaders(t *testing.T) {
 	}
 }
 
+func TestLiveServiceGemini4ContextTriggersInference(t *testing.T) {
+	h := newLiveHarness(t, LiveConfig{APIKey: "g4-key", Model: "gemini-4-live"})
+	defer h.close()
+	if err := h.service.HandleFrame(context.Background(), frames.NewLLMContextFrame(llm.NewContext(llm.User("hello"))), frames.Downstream); err != nil {
+		t.Fatal(err)
+	}
+	msg, ok := h.server.waitMessage(2*time.Second, hasKey("realtimeInput"))
+	if !ok || mustMap(t, msg["realtimeInput"], "realtimeInput")["text"] != " " {
+		t.Fatalf("Gemini 4 must follow turnComplete with a realtime text input, got %v", msg)
+	}
+}
+
 func TestLiveServiceGemini3ContextTriggersInference(t *testing.T) {
 	h := newLiveHarness(t, LiveConfig{APIKey: "g3-key"})
 	defer h.close()
@@ -846,5 +858,150 @@ func TestLiveServiceAnnouncesRealtimeUpstream(t *testing.T) {
 		if !ok || !f.(*frames.LLMServiceMetadataFrame).IsRealtimeService {
 			t.Fatalf("expected a realtime LLMServiceMetadataFrame upstream, got %v", f)
 		}
+	}
+}
+
+func TestLiveServiceAppendedMessagesAnsweredWhenContextComesBack(t *testing.T) {
+	h := newLiveHarness(t, LiveConfig{APIKey: "k", Model: "gemini-2.5-flash-native-audio-preview-09-2025"})
+	defer h.close()
+	ctx := context.Background()
+
+	if err := h.service.HandleFrame(ctx, frames.NewLLMMessagesAppendFrame([]llm.Message{llm.User("too early")}, true), frames.Downstream); err != nil {
+		t.Fatal(err)
+	}
+	c := llm.NewContext(llm.User("hello"))
+	if err := h.service.HandleFrame(ctx, frames.NewLLMContextFrame(c), frames.Downstream); err != nil {
+		t.Fatal(err)
+	}
+	msg, ok := h.server.waitMessage(2*time.Second, hasKey("clientContent"))
+	if !ok {
+		t.Fatal("no clientContent for the context")
+	}
+	turns, _ := mustMap(t, msg["clientContent"], "clientContent")["turns"].([]any)
+	if len(turns) != 1 {
+		t.Fatalf("an append before the first context must not be sent: %v", msg)
+	}
+
+	appended := frames.NewLLMMessagesAppendFrame([]llm.Message{llm.System("be terse"), llm.User("what time is it")}, true)
+	if err := h.service.HandleFrame(ctx, appended, frames.Downstream); err != nil {
+		t.Fatal(err)
+	}
+	msg, ok = h.server.waitMessage(2*time.Second, hasKey("clientContent"))
+	if !ok {
+		t.Fatal("appended messages not sent")
+	}
+	cc := mustMap(t, msg["clientContent"], "clientContent")
+	turns, _ = cc["turns"].([]any)
+	if cc["turnComplete"] != false || len(turns) != 2 {
+		t.Fatalf("appended content = %v", cc)
+	}
+	for i, want := range []string{"be terse", "what time is it"} {
+		turn := mustMap(t, turns[i], "turn")
+		parts, _ := turn["parts"].([]any)
+		if turn["role"] != "user" || len(parts) != 1 || mustMap(t, parts[0], "part")["text"] != want {
+			t.Fatalf("turn %d = %v", i, turn)
+		}
+	}
+	if msg, ok := h.server.waitMessage(200*time.Millisecond, hasKey("clientContent")); ok {
+		t.Fatalf("the turn must wait for the context to come back upstream: %v", msg)
+	}
+	c.Add(appended.Messages...)
+	if err := h.service.HandleFrame(ctx, frames.NewLLMContextFrame(c), frames.Downstream); err != nil {
+		t.Fatal(err)
+	}
+	if err := h.service.HandleFrame(ctx, frames.NewLLMContextFrame(c), frames.Upstream); err != nil {
+		t.Fatal(err)
+	}
+	msg, ok = h.server.waitMessage(2*time.Second, hasKey("clientContent"))
+	if !ok {
+		t.Fatal("turn not completed when the context came back upstream")
+	}
+	if cc := mustMap(t, msg["clientContent"], "clientContent"); cc["turnComplete"] != true || cc["turns"] != nil {
+		t.Fatalf("turn completion = %v", cc)
+	}
+}
+
+func TestLiveServiceThinkingLevelDefault(t *testing.T) {
+	thinkingFor := func(cfg LiveConfig) any {
+		raw, _ := json.Marshal(NewLiveService(cfg).setupMessage())
+		var msg map[string]any
+		_ = json.Unmarshal(raw, &msg)
+		return mustMap(t, mustMap(t, msg["setup"], "setup")["generationConfig"], "generationConfig")["thinkingConfig"]
+	}
+	budget := 512
+	for _, tc := range []struct {
+		name string
+		cfg  LiveConfig
+		want any
+	}{
+		{"thinking model gets the lowest level", LiveConfig{Model: "gemini-3.8-live-extended-thinking"}, map[string]any{"thinkingLevel": "LOW"}},
+		{"budget alone still gets a level", LiveConfig{Model: "gemini-3.8-live-extended-thinking", Thinking: &Thinking{Budget: &budget}}, map[string]any{"thinkingBudget": float64(512), "thinkingLevel": "LOW"}},
+		{"explicit level wins", LiveConfig{Model: "gemini-3.8-live-extended-thinking", Thinking: &Thinking{Level: "HIGH"}}, map[string]any{"thinkingLevel": "HIGH"}},
+		{"earlier thinking model has no default", LiveConfig{Model: "gemini-2.5-flash-exp-native-audio-thinking-dialog"}, nil},
+		{"non-thinking model has no default", LiveConfig{}, nil},
+	} {
+		if got := thinkingFor(tc.cfg); fmt.Sprint(got) != fmt.Sprint(tc.want) {
+			t.Fatalf("%s: thinkingConfig = %v, want %v", tc.name, got, tc.want)
+		}
+	}
+}
+
+func TestLiveServiceAppendedContentDroppedOnInterruptionAndReconnect(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		after func(t *testing.T, h *liveHarness)
+	}{
+		{"interruption", func(t *testing.T, h *liveHarness) {
+			if err := h.service.HandleFrame(context.Background(), frames.NewInterruptionFrame(), frames.Downstream); err != nil {
+				t.Fatal(err)
+			}
+		}},
+		{"restart", func(t *testing.T, h *liveHarness) {
+			h.service.restart()
+			reopened(t, h)
+		}},
+		{"dropped connection", func(t *testing.T, h *liveHarness) {
+			h.server.dropConnection()
+			reopened(t, h)
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			h := newLiveHarness(t, LiveConfig{APIKey: "k", Model: "gemini-2.5-flash-native-audio-preview-09-2025", Backoff: realtime.Backoff{Initial: 10 * time.Millisecond, Max: 20 * time.Millisecond}})
+			defer h.close()
+			ctx := context.Background()
+			c := llm.NewContext(llm.User("hello"))
+			if err := h.service.HandleFrame(ctx, frames.NewLLMContextFrame(c), frames.Downstream); err != nil {
+				t.Fatal(err)
+			}
+			if _, ok := h.server.waitMessage(2*time.Second, hasKey("clientContent")); !ok {
+				t.Fatal("context not sent")
+			}
+			note := llm.User("note")
+			if err := h.service.HandleFrame(ctx, frames.NewLLMMessagesAppendFrame([]llm.Message{note}, false), frames.Downstream); err != nil {
+				t.Fatal(err)
+			}
+			if _, ok := h.server.waitMessage(2*time.Second, hasKey("clientContent")); !ok {
+				t.Fatal("appended note not sent")
+			}
+			c.Add(note)
+			tc.after(t, h)
+			if err := h.service.HandleFrame(ctx, frames.NewLLMContextFrame(c), frames.Upstream); err != nil {
+				t.Fatal(err)
+			}
+			if msg, ok := h.server.waitMessage(300*time.Millisecond, hasKey("clientContent")); ok {
+				t.Fatalf("stale turn completion sent: %v", msg)
+			}
+		})
+	}
+}
+
+func reopened(t *testing.T, h *liveHarness) {
+	t.Helper()
+	if _, ok := h.server.waitMessage(2*time.Second, hasKey("setup")); !ok {
+		t.Fatal("no setup after reconnect")
+	}
+	h.server.send(map[string]any{"setupComplete": map[string]any{}})
+	if _, ok := h.server.waitMessage(2*time.Second, hasKey("clientContent")); !ok {
+		t.Fatal("context not resent after reconnect")
 	}
 }

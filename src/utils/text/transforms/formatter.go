@@ -1,24 +1,30 @@
 package transforms
 
-import "regexp"
+import (
+	"regexp"
+	"strings"
+)
+
+var asciiDigits = Func(strings.NewReplacer("०", "0", "१", "1", "२", "2", "३", "3", "४", "4", "५", "5", "६", "6", "७", "7", "८", "8", "९", "9").Replace)
 
 var urlRe = regexp.MustCompile(`(?i)\b(?:https?://|www\.)[^\s<>"]+`)
 
 type VoiceFormatterOptions struct {
-	Locale             *Locale
-	EmailToSpeech      bool
-	ExpandPhoneNumbers bool
-	CodePatterns       []*regexp.Regexp
-	SpellCodes         bool
-	NormalizeDates     bool
-	NormalizeTimes     bool
-	ExpandCurrency     bool
-	ExpandPercentages  bool
-	ExpandUnits        bool
-	NormalizeAcronyms  bool
-	ExpandNumbers      bool
-	NumberDigitCutoff  int
-	CustomReplacements []Replacement
+	Locale                  *Locale
+	EmailToSpeech           bool
+	ExpandPhoneNumbers      bool
+	CodePatterns            []*regexp.Regexp
+	SpellCodes              bool
+	NormalizeDates          bool
+	NormalizeTimes          bool
+	ExpandCurrency          bool
+	ExpandPercentages       bool
+	PercentageTrailingZeros bool
+	ExpandUnits             bool
+	NormalizeAcronyms       bool
+	ExpandNumbers           bool
+	NumberDigitCutoff       int
+	CustomReplacements      []Replacement
 }
 
 func DefaultVoiceFormatterOptions(loc *Locale) VoiceFormatterOptions {
@@ -51,7 +57,7 @@ func NewVoiceFormatter(o VoiceFormatterOptions) (*Chain, error) {
 	add(o.NormalizeDates, NormalizeDates(l))
 	add(o.NormalizeTimes, NormalizeTimes(l))
 	add(o.ExpandCurrency, ExpandCurrency(l))
-	add(o.ExpandPercentages, ExpandPercentages(l))
+	add(o.ExpandPercentages, expandPercentages(l, o.PercentageTrailingZeros))
 	add(o.ExpandUnits, ExpandUnits(l))
 	add(o.NormalizeAcronyms, NormalizeAcronyms)
 	add(o.ExpandNumbers, ExpandNumbers(l, o.NumberDigitCutoff))
@@ -61,6 +67,9 @@ func NewVoiceFormatter(o VoiceFormatterOptions) (*Chain, error) {
 			return nil, err
 		}
 		ts = append(ts, r)
+	}
+	if len(ts) > 0 {
+		ts = append([]Transform{asciiDigits}, ts...)
 	}
 	c := NewChain(ts...)
 	c.protect = urlRe

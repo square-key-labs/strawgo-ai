@@ -105,7 +105,7 @@ func ClassifyError(err error) ErrorCategory
 | `ErrorCategoryApplication` | `application` | Your own code failed, not the provider. | No |
 | `ErrorCategoryContentFiltered` | `content_filtered` | The provider's content policy rejected the request, or the model refused. | No |
 
-A **permanent** category means retrying will give the same result until something changes (new credentials, more credit, a different model). A service that reports one is called **unusable**: the failover strategy will not switch back to it, and the task applies its `ProcessorUnusablePolicy`.
+A **permanent** category means retrying will give the same result until something changes (new credentials, more credit, a different model). A service that reports one is called **unusable**: the failover strategy will not switch back to it, and the task applies its `ProcessorUnusablePolicy`. Strawgo treats `quota` as permanent for failover, where Pipecat keeps a service that reports exhausted credits usable.
 
 `ClassifyHTTPStatus` maps a status code as in the table; any other code is `unknown`. `ClassifyError` walks the error chain with `errors.As` and returns the first match of:
 
@@ -153,8 +153,8 @@ Built-in sources:
 | Source | Errors | Fatal? |
 | --- | --- | --- |
 | `llmservice.Service` | "generation failed" (stream error), "response refused" (refusal) | No |
-| STT base | "STT connect failed", "settings update failed", "transcription failed", "transcription backlog full"; provider errors through `Sink.Error` | No, except providers built on `reconnect.Session` once reconnection gives up |
-| TTS base | "TTS connect failed", "TTS request failed", "TTS stream failed", "settings update failed"; provider errors through `Sink.Error` | No, except providers built on `reconnect.Session` once reconnection gives up |
+| STT base | "STT connect failed", "settings update failed", "transcription failed", "transcription backlog full"; provider errors through `Sink.Error` | No, except providers built on `reconnect.Session` once reconnecting after dropped connections gives up. Four refused connections in a row, or one permanent refusal (401, 402, 403), give a non-fatal `configuration` error instead |
+| TTS base | "TTS connect failed", "TTS request failed", "TTS stream failed", "settings update failed"; provider errors through `Sink.Error` | No, except providers built on `reconnect.Session` once reconnecting after dropped connections gives up. Four refused connections in a row, or one permanent refusal (401, 402, 403), give a non-fatal `configuration` error instead |
 | `reconnect.Session` | "connection failed after N attempts", "connection dropped N times in a row" | Yes; each earlier failed attempt is reported as non-fatal. A handshake rejected with an HTTP status is a `*reconnect.HandshakeError`, so its category comes from the status. |
 | OpenAI Realtime, Gemini Live | "connection lost" | Yes |
 | WebRTC output | "webrtc output encoder" | Yes |

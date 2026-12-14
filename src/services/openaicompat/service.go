@@ -17,6 +17,8 @@ type ServiceConfig struct {
 	HTTPClient     *http.Client
 	Retry          RetryPolicy
 	ServiceOptions []llmservice.Option
+
+	UseProviderThinkingDefault bool
 }
 
 type Defaults struct {

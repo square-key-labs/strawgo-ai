@@ -9,9 +9,11 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"maps"
 	"net"
 	"net/http"
 	"net/url"
+	"regexp"
 	"strings"
 	"sync"
 	"time"
@@ -19,6 +21,7 @@ import (
 	"github.com/google/uuid"
 	"github.com/square-key-labs/strawgo-ai/src/frames"
 	"github.com/square-key-labs/strawgo-ai/src/llm"
+	"github.com/square-key-labs/strawgo-ai/src/logger"
 	"github.com/square-key-labs/strawgo-ai/src/services/llmservice"
 	"github.com/square-key-labs/strawgo-ai/src/services/openaicompat/httpretry"
 )
@@ -52,6 +55,8 @@ type LLMConfig struct {
 	SafetySettings []map[string]any
 	HTTPClient     *http.Client
 	Retry          RetryPolicy
+
+	UseProviderThinkingDefault bool
 }
 
 type ProviderConfig struct {
@@ -63,6 +68,67 @@ type ProviderConfig struct {
 	SafetySettings []map[string]any
 	HTTPClient     *http.Client
 	Retry          RetryPolicy
+
+	UseProviderThinkingDefault bool
+}
+
+var thinkingDefaults = map[string]map[string]any{
+	"gemini-2.5-flash-lite":              {"thinkingBudget": 0},
+	"gemini-3-flash-preview":             {"thinkingLevel": "minimal"},
+	"gemini-3.1-flash-lite":              {"thinkingLevel": "minimal"},
+	"gemini-3.1-pro-preview":             {"thinkingLevel": "low"},
+	"gemini-3.1-pro-preview-customtools": {"thinkingLevel": "low"},
+	"gemini-3.5-flash":                   {"thinkingLevel": "minimal"},
+	"gemini-3.5-flash-lite":              {"thinkingLevel": "minimal"},
+	"gemini-3.6-flash":                   {"thinkingLevel": "minimal"},
+	"gemini-3.7-flash":                   {"thinkingLevel": "low"},
+	"gemini-3.8-flash":                   {"thinkingLevel": "low"},
+	"gemini-4-argon":                     {"thinkingLevel": "low"},
+	"gemini-4-carbon":                    {"thinkingLevel": "low"},
+	"gemini-4-hydrogen":                  {"thinkingLevel": "low"},
+	"gemini-4-neon":                      {"thinkingLevel": "low"},
+	"gemma-4-26b-a4b-it":                 {"thinkingLevel": "minimal"},
+	"gemma-4-31b-it":                     {"thinkingLevel": "minimal"},
+}
+
+var reroutedModels = map[string]string{
+	"gemini-2.5-flash": "gemini-3.5-flash-lite",
+	"gemini-2.5-pro":   "gemini-3.8-flash",
+}
+
+var prefillSupported = []string{"gemini-2.", "gemini-3-", "gemini-3.1-", "gemini-pro-latest"}
+
+var modelVersionSuffix = regexp.MustCompile(`-\d{3}$`)
+
+func modelName(model string) string {
+	name := strings.ToLower(model)
+	if i := strings.LastIndex(name, "/"); i >= 0 {
+		name = name[i+1:]
+	}
+	name = modelVersionSuffix.ReplaceAllString(name, "")
+	if served, ok := reroutedModels[name]; ok {
+		return served
+	}
+	return name
+}
+
+func thinkingDefault(model string) map[string]any {
+	return thinkingDefaults[modelName(model)]
+}
+
+func takesThinkingLevel(model string) bool {
+	name := modelName(model)
+	return strings.HasPrefix(name, "gemini-3") || strings.HasPrefix(name, "gemini-4") || strings.HasPrefix(name, "gemma-4")
+}
+
+func needsTrailingUser(model string) bool {
+	name := modelName(model)
+	for _, p := range prefillSupported {
+		if strings.HasPrefix(name, p) {
+			return false
+		}
+	}
+	return true
 }
 
 type Provider struct {
@@ -78,7 +144,10 @@ func NewProvider(cfg ProviderConfig) *Provider {
 		cfg.Name = "Gemini"
 	}
 	if cfg.HTTPClient == nil {
-		cfg.HTTPClient = NewHTTPClient()
+		cfg.HTTPClient = defaultHTTPClient
+	}
+	if cfg.Thinking != nil && cfg.Thinking.Budget != nil && takesThinkingLevel(cfg.Model) {
+		logger.Warn("[%s] thinking budget is the pre-Gemini 3 thinking control, and %s may ignore it or reject the request outright. Use a thinking level instead.", cfg.Name, cfg.Model)
 	}
 	return &Provider{cfg: cfg, sigs: make(map[string]string)}
 }
@@ -107,6 +176,8 @@ func NewLLMService(config LLMConfig, opts ...llmservice.Option) *llmservice.Serv
 		SafetySettings: config.SafetySettings,
 		HTTPClient:     config.HTTPClient,
 		Retry:          config.Retry,
+
+		UseProviderThinkingDefault: config.UseProviderThinkingDefault,
 	})
 	return llmservice.New(p, append([]llmservice.Option{llmservice.WithName("Gemini"), llmservice.WithSettings(SettingsFrom(model, config.SystemPrompt, config.Temperature, config.MaxTokens))}, opts...)...)
 }
@@ -121,6 +192,8 @@ func SettingsFrom(model, system string, temperature float64, maxTokens int) llm.
 	}
 	return s
 }
+
+var defaultHTTPClient = NewHTTPClient()
 
 func NewHTTPClient() *http.Client {
 	t := http.DefaultTransport.(*http.Transport).Clone()
@@ -163,18 +236,17 @@ func (e *APIError) Error() string {
 }
 
 func (p *Provider) Stream(ctx context.Context, snapshot llm.Snapshot, settings llm.Settings, emit func(llm.Event)) error {
-	model := settings.Model
-	if model == "" {
-		model = p.cfg.Model
+	if settings.Model == "" {
+		settings.Model = p.cfg.Model
 	}
-	if model == "" {
+	if settings.Model == "" {
 		return errors.New("gemini: model is required")
 	}
 	payload, err := json.Marshal(p.BuildRequest(snapshot, settings))
 	if err != nil {
 		return err
 	}
-	target := p.cfg.URL(model)
+	target := p.cfg.URL(settings.Model)
 	resp, err := httpretry.Do(ctx, p.cfg.HTTPClient, p.cfg.Retry, func(ctx context.Context) (*http.Request, error) {
 		req, err := http.NewRequestWithContext(ctx, http.MethodPost, target, bytes.NewReader(payload))
 		if err != nil {
@@ -470,6 +542,9 @@ func (p *Provider) signature(id string) string {
 
 func (p *Provider) BuildRequest(snapshot llm.Snapshot, settings llm.Settings) map[string]any {
 	system, contents := p.ConvertMessages(snapshot.Messages, settings.SystemInstruction)
+	if n := len(contents); n > 0 && contents[n-1].Role == "model" && needsTrailingUser(settings.Model) {
+		contents = append(contents, Content{Role: "user", Parts: []wirePart{{Text: "."}}})
+	}
 	body := map[string]any{"contents": contents}
 	if system != "" {
 		body["systemInstruction"] = map[string]any{"parts": []map[string]any{{"text": system}}}
@@ -499,6 +574,8 @@ func (p *Provider) BuildRequest(snapshot llm.Snapshot, settings llm.Settings) ma
 			tc["includeThoughts"] = true
 		}
 		gen["thinkingConfig"] = tc
+	} else if def := thinkingDefault(settings.Model); def != nil && !p.cfg.UseProviderThinkingDefault {
+		gen["thinkingConfig"] = maps.Clone(def)
 	}
 	if f := settings.ResponseFormat; f.Structured() {
 		gen["responseMimeType"] = "application/json"

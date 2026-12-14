@@ -276,9 +276,6 @@ func (p *VADInputProcessor) handleAudio(f *frames.AudioFrame) {
 	}
 
 	if p.vadState == VADStateSpeaking {
-		if p.idleTimer != nil {
-			p.idleTimer.Reset(p.audioIdleTimeout)
-		}
 		p.maybeSpeechActivity()
 	}
 }

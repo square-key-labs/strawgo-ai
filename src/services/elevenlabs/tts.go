@@ -17,7 +17,9 @@ import (
 	"time"
 
 	"github.com/gorilla/websocket"
+	"github.com/square-key-labs/strawgo-ai/src/audio/resample"
 	"github.com/square-key-labs/strawgo-ai/src/frames"
+	"github.com/square-key-labs/strawgo-ai/src/services/httpclient"
 	"github.com/square-key-labs/strawgo-ai/src/services/reconnect"
 	"github.com/square-key-labs/strawgo-ai/src/services/tts"
 )
@@ -75,6 +77,7 @@ type TTSService struct {
 	initSent map[string]bool
 	open     string
 	words    map[string]*wordState
+	resample map[string]*httpTTSState
 }
 
 func NewTTSService(config TTSConfig) *TTSService {
@@ -84,7 +87,7 @@ func NewTTSService(config TTSConfig) *TTSService {
 	}
 	client := config.HTTPClient
 	if client == nil {
-		client = &http.Client{}
+		client = httpclient.Default()
 	}
 	s := &TTSService{
 		apiKey:        config.APIKey,
@@ -95,6 +98,7 @@ func NewTTSService(config TTSConfig) *TTSService {
 		client:        client,
 		initSent:      make(map[string]bool),
 		words:         make(map[string]*wordState),
+		resample:      make(map[string]*httpTTSState),
 	}
 	sampleRate, codec, bytesPerSample := parseOutputFormat(config.OutputFormat)
 	aggregation := tts.AggregateSentences
@@ -147,11 +151,22 @@ func parseOutputFormat(format string) (int, string, int) {
 	}
 }
 
+func (s *TTSService) pcm() bool {
+	return s.outputFormat == "" || strings.HasPrefix(s.outputFormat, "pcm_")
+}
+
 func (s *TTSService) format() string {
-	if s.outputFormat != "" {
+	if !s.pcm() {
 		return s.outputFormat
 	}
-	return "pcm_" + strconv.Itoa(s.SampleRate())
+	return "pcm_" + strconv.Itoa(s.requestRate())
+}
+
+func (s *TTSService) requestRate() int {
+	if rate := s.SampleRate(); httpTTSRates[rate] {
+		return rate
+	}
+	return httpTTSFallbackRate
 }
 
 func (s *TTSService) voiceSettingsMap(settings frames.TTSSettings) map[string]any {
@@ -206,6 +221,7 @@ func (s *TTSService) Connect(ctx context.Context, sink tts.Sink) error {
 			s.mu.Lock()
 			clear(s.initSent)
 			clear(s.words)
+			clear(s.resample)
 			s.open = ""
 			s.mu.Unlock()
 		},
@@ -280,6 +296,7 @@ func (s *TTSService) Flush(contextID string) error {
 func (s *TTSService) Cancel(contextID string) error {
 	s.mu.Lock()
 	delete(s.words, contextID)
+	delete(s.resample, contextID)
 	s.mu.Unlock()
 	return s.closeContext(contextID)
 }
@@ -328,7 +345,7 @@ func (s *TTSService) onMessage(sink tts.Sink, data []byte) {
 		audio, err := base64.StdEncoding.DecodeString(resp.Audio)
 		if err != nil {
 			sink.Error(err, false)
-		} else {
+		} else if audio = s.resampled(resp.ContextID, audio); len(audio) > 0 {
 			sink.Audio(resp.ContextID, audio)
 		}
 	}
@@ -341,12 +358,36 @@ func (s *TTSService) onMessage(sink tts.Sink, data []byte) {
 		s.mu.Lock()
 		state := s.words[resp.ContextID]
 		delete(s.words, resp.ContextID)
+		rs := s.resample[resp.ContextID]
+		delete(s.resample, resp.ContextID)
 		s.mu.Unlock()
+		if out := rs.flush(); len(out) > 0 {
+			sink.Audio(resp.ContextID, out)
+		}
 		if state != nil && state.partial != "" {
 			sink.Words(resp.ContextID, []tts.Word{{Text: state.partial, Start: seconds(state.partialStart)}})
 		}
 		sink.Done(resp.ContextID)
 	}
+}
+
+func (s *TTSService) resampled(contextID string, audio []byte) []byte {
+	rate, outRate := s.requestRate(), s.SampleRate()
+	if rate == outRate || !s.pcm() {
+		return audio
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	st := s.resample[contextID]
+	if st == nil {
+		rs, err := resample.New(rate, outRate)
+		if err != nil {
+			return audio
+		}
+		st = &httpTTSState{rs: rs}
+		s.resample[contextID] = st
+	}
+	return st.convert(audio)
 }
 
 func seconds(v float64) time.Duration {
@@ -415,5 +456,8 @@ func (s *TTSService) Synthesize(ctx context.Context, req tts.Request) (io.ReadCl
 		resp.Body.Close()
 		return nil, fmt.Errorf("elevenlabs HTTP %d: %s", resp.StatusCode, strings.TrimSpace(string(msg)))
 	}
-	return resp.Body, nil
+	if !s.pcm() {
+		return resp.Body, nil
+	}
+	return tts.NewReadCloser(tts.ResampleReader(resp.Body, s.requestRate(), req.SampleRate), resp.Body), nil
 }

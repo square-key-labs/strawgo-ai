@@ -602,3 +602,255 @@ func TestWAVHelpers(t *testing.T) {
 		t.Fatal("payload mismatch")
 	}
 }
+
+func TestSegmentedDropsAudioReceivedWhileMuted(t *testing.T) {
+	mute := func(r *rig, on bool) {
+		r.send(frames.NewSTTMuteFrame(on))
+		r.systemBarrier(t)
+	}
+	speak := func(r *rig, started bool) {
+		if started {
+			r.send(frames.NewVADUserStartedSpeakingFrame(0.2))
+		} else {
+			r.send(frames.NewVADUserStoppedSpeakingFrame(0))
+		}
+		r.systemBarrier(t)
+	}
+	cases := []struct {
+		name string
+		run  func(r *rig)
+		want [][]byte
+	}{
+		{"turn spoken while muted", func(r *rig) {
+			mute(r, true)
+			speak(r, true)
+			sendAudio(t, r, 1, 3)
+			speak(r, false)
+		}, nil},
+		{"mute in the middle of a segment", func(r *rig) {
+			speak(r, true)
+			sendAudio(t, r, 1, 2)
+			mute(r, true)
+			sendAudio(t, r, 1, 3)
+			mute(r, false)
+			sendAudio(t, r, 1, 4)
+			speak(r, false)
+		}, [][]byte{append(pcm(320, 2), pcm(320, 4)...)}},
+		{"audio before a muted turn", func(r *rig) {
+			sendAudio(t, r, 1, 1)
+			mute(r, true)
+			speak(r, true)
+			sendAudio(t, r, 1, 3)
+			speak(r, false)
+		}, nil},
+		{"unmuted before speech", func(r *rig) {
+			sendAudio(t, r, 1, 1)
+			mute(r, true)
+			sendAudio(t, r, 1, 3)
+			mute(r, false)
+			sendAudio(t, r, 1, 4)
+			speak(r, true)
+			sendAudio(t, r, 1, 2)
+			speak(r, false)
+		}, [][]byte{append(pcm(320, 4), pcm(320, 2)...)}},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			p := &fakeSegmented{}
+			r := newRig(t, NewSegmented("whisper", p, Options{SampleRate: 16000, TrailingSilence: -1}), nil)
+			tc.run(r)
+			r.send(frames.NewEndFrame())
+			r.down.waitFor(t, "EndFrame", atLeast[*frames.EndFrame](1))
+			r.down.waitFor(t, "transcripts", atLeast[*frames.TranscriptionFrame](len(tc.want)))
+			got := p.all()
+			if len(got) != len(tc.want) {
+				t.Fatalf("segments = %d, want %d", len(got), len(tc.want))
+			}
+			for i, wav := range got {
+				if data := checkWAV(t, wav, 16000); !bytes.Equal(data, tc.want[i]) {
+					t.Fatalf("segment %d: %v, want %v", i, data[:min(len(data), 8)], tc.want[i][:8])
+				}
+			}
+		})
+	}
+}
+
+func TestTextTransformsRewriteTranscriptsByType(t *testing.T) {
+	p := newFakeStream()
+	b := NewStreaming("stt", p, Options{})
+	r := newRig(t, b, nil)
+	s := p.getSink(t)
+	var kinds []TranscriptionType
+	var mu sync.Mutex
+	b.AddTextTransformer(func(text string, kind TranscriptionType) string {
+		mu.Lock()
+		kinds = append(kinds, kind)
+		mu.Unlock()
+		return text + "!"
+	}, TranscriptionAny)
+	remove := b.AddTextTransformer(func(text string, _ TranscriptionType) string { return "[redacted]" }, TranscriptionFinal)
+
+	s.Transcript(Transcript{Text: "card 4111"})
+	s.Transcript(Transcript{Text: "card 4111", Final: true})
+	eager := frames.NewEagerTranscriptionFrame("card 4111", "")
+	eager.Result = "raw"
+	s.Push(eager, frames.Downstream)
+	fs := r.down.waitFor(t, "eager", atLeast[*frames.EagerTranscriptionFrame](1))
+	if got := ofType[*frames.InterimTranscriptionFrame](fs)[0].Text; got != "card 4111!" {
+		t.Fatalf("interim = %q", got)
+	}
+	if got := ofType[*frames.TranscriptionFrame](fs)[0].Text; got != "[redacted]" {
+		t.Fatalf("final = %q", got)
+	}
+	if e := ofType[*frames.EagerTranscriptionFrame](fs)[0]; e.Text != "[redacted]" || e.Result != nil {
+		t.Fatalf("eager = %q result=%v", e.Text, e.Result)
+	}
+	mu.Lock()
+	want := []TranscriptionType{TranscriptionInterim, TranscriptionFinal, TranscriptionFinal}
+	if len(kinds) != 3 || kinds[0] != want[0] || kinds[1] != want[1] || kinds[2] != want[2] {
+		t.Fatalf("kinds = %v", kinds)
+	}
+	mu.Unlock()
+
+	remove()
+	s.Transcript(Transcript{Text: "again", Final: true})
+	fs = r.down.waitFor(t, "second final", atLeast[*frames.TranscriptionFrame](2))
+	if got := ofType[*frames.TranscriptionFrame](fs)[1].Text; got != "again!" {
+		t.Fatalf("after remove = %q", got)
+	}
+}
+
+func TestEmptyFinalizeConfirmationPushesTranscriptionFinalized(t *testing.T) {
+	p := newFakeStream()
+	start := frames.NewStartFrame()
+	start.EnableMetrics = true
+	r := newRig(t, NewStreaming("stt", p, Options{}), start)
+	s := p.getSink(t)
+
+	s.Transcript(Transcript{Final: true, Finalized: true})
+	r.dataBarrier(t)
+	if n := len(ofType[*frames.TranscriptionFinalizedFrame](r.down.snapshot())); n != 0 {
+		t.Fatalf("finalized pushed without a finalize request: %d", n)
+	}
+
+	speechTurn(t, r)
+	s.Transcript(Transcript{Text: "hello", Final: true})
+	s.Transcript(Transcript{Final: true, Finalized: true})
+	s.Transcript(Transcript{Final: true, Finalized: true})
+	fs := r.down.waitFor(t, "finalized", atLeast[*frames.TranscriptionFinalizedFrame](1))
+	if len(metrics[frames.TTFBMetricsData](fs)) != 1 {
+		t.Fatalf("ttfb not reported on the confirmation: %v", names(fs))
+	}
+	r.dataBarrier(t)
+	if n := len(ofType[*frames.TranscriptionFinalizedFrame](r.down.snapshot())); n != 1 {
+		t.Fatalf("finalized frames = %d", n)
+	}
+
+	r.send(frames.NewVADUserStartedSpeakingFrame(0.2))
+	r.send(frames.NewVADUserStoppedSpeakingFrame(0))
+	r.send(frames.NewVADUserStartedSpeakingFrame(0.2))
+	r.systemBarrier(t)
+	s.Transcript(Transcript{Final: true, Finalized: true})
+	r.dataBarrier(t)
+	if n := len(ofType[*frames.TranscriptionFinalizedFrame](r.down.snapshot())); n != 1 {
+		t.Fatalf("confirmation after speech resumed finalized a turn: %d", n)
+	}
+}
+
+func TestSpeakerRunsFallBackToOneUnsplitTranscript(t *testing.T) {
+	if runs := SpeakerRuns("a b", []Word{{Text: "a", Speaker: "1"}, {Text: "b"}}); runs != nil {
+		t.Fatalf("runs with an unlabelled word = %v", runs)
+	}
+	if runs := SpeakerRuns("a b", []Word{{Text: "a", Speaker: "1"}, {Text: "zz", Speaker: "2"}}); runs != nil {
+		t.Fatalf("runs with an unmatched word = %v", runs)
+	}
+	p := newFakeStream()
+	r := newRig(t, NewStreaming("stt", p, Options{}), nil)
+	s := p.getSink(t)
+	s.Transcript(Transcript{Text: "one", Final: true, Finalized: true, Runs: []SpeakerRun{{Speaker: "B", Text: "one"}}})
+	s.Transcript(Transcript{Text: "two three", Final: true, Runs: []SpeakerRun{{Speaker: "A", Text: "two"}, {Speaker: "B", Text: "three"}}})
+	s.Transcript(Transcript{Text: "four", Final: true})
+	fs := r.down.waitFor(t, "four frames", atLeast[*frames.TranscriptionFrame](4))
+	ts := ofType[*frames.TranscriptionFrame](fs)
+	if ts[0].Speaker.Number != 1 || ts[1].Speaker.Number != 2 || ts[2].Speaker != ts[0].Speaker || ts[3].Speaker != nil {
+		t.Fatalf("speakers = %+v %+v %+v %+v", ts[0].Speaker, ts[1].Speaker, ts[2].Speaker, ts[3].Speaker)
+	}
+	if !ts[0].Finalized || ts[1].Finalized || ts[2].Finalized {
+		t.Fatal("finalized must follow the transcript and mark only its last run")
+	}
+}
+
+func TestFinalizedTranscriptAfterSpeechResumedIsNotFinalized(t *testing.T) {
+	p := newFakeStream()
+	r := newRig(t, NewStreaming("stt", p, Options{}), nil)
+	s := p.getSink(t)
+	speechTurn(t, r)
+	r.send(frames.NewVADUserStartedSpeakingFrame(0.2))
+	r.systemBarrier(t)
+	s.Transcript(Transcript{Text: "first half", Final: true, Finalized: true})
+	fs := r.down.waitFor(t, "transcript", atLeast[*frames.TranscriptionFrame](1))
+	if f := ofType[*frames.TranscriptionFrame](fs)[0]; f.Finalized {
+		t.Fatalf("finalize confirmation that arrived after the user resumed speaking still marked the transcript Finalized=%v (upstream drops the pending finalize on VAD start)", f.Finalized)
+	}
+}
+
+func TestSecondFinalizeConfirmationIsNotFinalizedAgain(t *testing.T) {
+	p := newFakeStream()
+	r := newRig(t, NewStreaming("stt", p, Options{}), nil)
+	s := p.getSink(t)
+	speechTurn(t, r)
+	s.Transcript(Transcript{Text: "one", Final: true, Finalized: true})
+	s.Transcript(Transcript{Text: "two", Final: true, Finalized: true})
+	fs := r.down.waitFor(t, "transcripts", atLeast[*frames.TranscriptionFrame](2))
+	n := 0
+	for _, f := range ofType[*frames.TranscriptionFrame](fs) {
+		if f.Finalized {
+			n++
+		}
+	}
+	if n != 1 {
+		t.Fatalf("one finalize request produced %d finalized transcripts", n)
+	}
+}
+
+type skippedFinalizeStream struct {
+	*fakeStream
+}
+
+func (s *skippedFinalizeStream) Finalize() bool { return false }
+
+func TestSkippedFinalizeDoesNotStripNextTurnFinalized(t *testing.T) {
+	p := &skippedFinalizeStream{fakeStream: newFakeStream()}
+	r := newRig(t, NewStreaming("stt", p, Options{}), nil)
+	s := p.getSink(t)
+
+	speechTurn(t, r)
+	r.send(frames.NewVADUserStartedSpeakingFrame(0.2))
+	r.systemBarrier(t)
+	s.Transcript(Transcript{Text: "hello world", Final: true, Finalized: true})
+
+	fs := r.down.waitFor(t, "transcript", atLeast[*frames.TranscriptionFrame](1))
+	if !ofType[*frames.TranscriptionFrame](fs)[0].Finalized {
+		t.Fatal("finalized transcript stripped as the answer to a finalize that was never sent")
+	}
+}
+
+func TestFinalizeAfterFinalizedClauseIsConfirmed(t *testing.T) {
+	p := newFakeStream()
+	r := newRig(t, NewStreaming("stt", p, Options{}), nil)
+	s := p.getSink(t)
+
+	r.send(frames.NewVADUserStartedSpeakingFrame(0.2))
+	r.systemBarrier(t)
+	s.Transcript(Transcript{Text: "first clause", Final: true, Finalized: true})
+	r.down.waitFor(t, "first clause", atLeast[*frames.TranscriptionFrame](1))
+	r.send(frames.NewVADUserStoppedSpeakingFrame(0))
+	r.systemBarrier(t)
+	s.Transcript(Transcript{Text: "second clause", Final: true})
+	s.Transcript(Transcript{Final: true, Finalized: true})
+	r.dataBarrier(t)
+
+	if n := len(ofType[*frames.TranscriptionFinalizedFrame](r.down.snapshot())); n != 1 {
+		t.Fatalf("finalized frames = %d, want 1", n)
+	}
+}

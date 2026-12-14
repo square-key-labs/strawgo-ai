@@ -19,6 +19,7 @@ import (
 
 	"github.com/square-key-labs/strawgo-ai/src/audio/resample"
 	"github.com/square-key-labs/strawgo-ai/src/frames"
+	"github.com/square-key-labs/strawgo-ai/src/services/httpclient"
 	"github.com/square-key-labs/strawgo-ai/src/services/tts"
 )
 
@@ -94,7 +95,7 @@ func NewHTTPTTSService(config HTTPTTSConfig) *HTTPTTSService {
 	}
 	client := config.HTTPClient
 	if client == nil {
-		client = &http.Client{}
+		client = httpclient.Default()
 	}
 	settings := frames.TTSSettings{Model: model, Voice: config.VoiceID, Language: config.Language}
 	if config.ApplyTextNormalization != "" {
@@ -224,15 +225,8 @@ func (s *HTTPTTSService) loop(ctx context.Context, sink tts.Sink, done chan stru
 			return
 		}
 		if j.flush {
-			if state != nil && state.rs != nil {
-				state.tail = state.rs.Flush(state.tail[:0])
-				if len(state.tail) > 0 {
-					out := make([]byte, 0, 2*len(state.tail))
-					for _, v := range state.tail {
-						out = binary.LittleEndian.AppendUint16(out, uint16(v))
-					}
-					sink.Audio(j.id, out)
-				}
+			if out := state.flush(); len(out) > 0 {
+				sink.Audio(j.id, out)
 			}
 			sink.Done(j.id)
 			continue
@@ -414,6 +408,18 @@ func (st *httpTTSState) convert(audio []byte) []byte {
 	}
 	out := st.rs.ProcessBytes(nil, audio)
 	st.carry = odd
+	return out
+}
+
+func (st *httpTTSState) flush() []byte {
+	if st == nil || st.rs == nil {
+		return nil
+	}
+	st.tail = st.rs.Flush(st.tail[:0])
+	out := make([]byte, 0, 2*len(st.tail))
+	for _, v := range st.tail {
+		out = binary.LittleEndian.AppendUint16(out, uint16(v))
+	}
 	return out
 }
 

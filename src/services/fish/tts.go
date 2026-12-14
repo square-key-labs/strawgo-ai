@@ -16,7 +16,7 @@ import (
 
 const (
 	DefaultURL     = "wss://api.fish.audio/v1/tts/live"
-	DefaultModel   = "s2.1-pro"
+	DefaultModel   = "s3-pro"
 	DefaultLatency = "balanced"
 )
 

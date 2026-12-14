@@ -238,13 +238,18 @@ func (s *STTService) onMessage(sink stt.Sink, raw []byte) {
 			sink.Transcript(stt.Transcript{Text: t, Final: true, Language: td.LanguageCode})
 		}
 	case "error":
-		sink.Error(&sarvamError{string(msg.Data)}, false)
+		sink.Error(&sarvamError{msg: string(msg.Data)}, false)
 	}
 }
 
-type sarvamError struct{ msg string }
+type sarvamError struct {
+	msg      string
+	category frames.ErrorCategory
+}
 
 func (e *sarvamError) Error() string { return "sarvam: " + e.msg }
+
+func (e *sarvamError) ErrorCategory() frames.ErrorCategory { return e.category }
 
 var languageCodes = map[string]string{
 	"en": "en-IN",

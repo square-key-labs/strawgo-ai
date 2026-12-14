@@ -6,8 +6,12 @@ import (
 	"encoding/json"
 	"errors"
 	"net/http"
+	"strings"
+	"sync"
 	"sync/atomic"
 	"time"
+	"unicode"
+	"unicode/utf8"
 
 	"github.com/square-key-labs/strawgo-ai/src/frames"
 	"github.com/square-key-labs/strawgo-ai/src/services/reconnect"
@@ -52,6 +56,9 @@ type TTSService struct {
 	dictID     string
 	baseURL    string
 	session    atomic.Pointer[reconnect.Session]
+
+	mu      sync.Mutex
+	pending map[string]string
 }
 
 func NewTTSService(config TTSConfig) *TTSService {
@@ -92,6 +99,7 @@ func NewTTSService(config TTSConfig) *TTSService {
 		generation: config.GenerationConfig,
 		dictID:     config.PronunciationDictID,
 		baseURL:    baseURL,
+		pending:    make(map[string]string),
 	}
 	s.Base = tts.NewStreaming("CartesiaTTS", s, tts.Options{
 		Settings:       frames.TTSSettings{Model: model, Voice: config.VoiceID, Language: language},
@@ -141,6 +149,9 @@ func (s *TTSService) Disconnect(graceful bool) {
 	if session := s.session.Load(); session != nil {
 		session.Close(graceful)
 	}
+	s.mu.Lock()
+	clear(s.pending)
+	s.mu.Unlock()
 }
 
 type voice struct {
@@ -200,6 +211,11 @@ func (s *TTSService) send(v any) error {
 }
 
 func (s *TTSService) Speak(contextID, text string) error {
+	if characterLanguage(s.Settings().Language) {
+		s.mu.Lock()
+		s.pending[contextID] += text
+		s.mu.Unlock()
+	}
 	return s.send(s.buildRequest(contextID, text, true))
 }
 
@@ -208,6 +224,7 @@ func (s *TTSService) Flush(contextID string) error {
 }
 
 func (s *TTSService) Cancel(contextID string) error {
+	s.forget(contextID)
 	return s.send(struct {
 		ContextID string `json:"context_id"`
 		Cancel    bool   `json:"cancel"`
@@ -250,13 +267,65 @@ func (s *TTSService) onMessage(sink tts.Sink, data []byte) {
 		for i, w := range ts.Words {
 			words[i] = tts.Word{Text: w, Start: time.Duration(ts.Start[i] * float64(time.Second))}
 		}
+		if characterLanguage(s.Settings().Language) {
+			words = s.spaceCharacters(resp.ContextID, mergeMarks(words))
+		}
 		sink.Words(resp.ContextID, words)
 	case "done":
+		s.forget(resp.ContextID)
 		sink.Done(resp.ContextID)
 	case "error":
 		sink.Error(errors.New("cartesia: "+resp.Error), false)
 		if resp.ContextID != "" {
+			s.forget(resp.ContextID)
 			sink.Done(resp.ContextID)
 		}
 	}
+}
+
+func (s *TTSService) forget(contextID string) {
+	s.mu.Lock()
+	delete(s.pending, contextID)
+	s.mu.Unlock()
+}
+
+func characterLanguage(language string) bool {
+	base, _, _ := strings.Cut(strings.ToLower(language), "-")
+	return base == "zh" || base == "ja" || base == "th"
+}
+
+func attaches(token string) bool {
+	r, _ := utf8.DecodeRuneInString(token)
+	return unicode.In(r, unicode.Mn, unicode.Mc, unicode.Me) || unicode.IsPunct(r) && !unicode.In(r, unicode.Ps, unicode.Pi)
+}
+
+func mergeMarks(words []tts.Word) []tts.Word {
+	var out []tts.Word
+	for _, w := range words {
+		if len(out) > 0 && attaches(w.Text) {
+			out[len(out)-1].Text += w.Text
+			continue
+		}
+		out = append(out, w)
+	}
+	return out
+}
+
+func (s *TTSService) spaceCharacters(contextID string, words []tts.Word) []tts.Word {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	rest := s.pending[contextID]
+	for i, w := range words {
+		words[i].OwnSpacing = true
+		idx := strings.Index(rest, w.Text)
+		if idx < 0 {
+			continue
+		}
+		if strings.IndexFunc(rest[:idx], unicode.IsSpace) >= 0 {
+			words[i].Text = " " + w.Text
+		}
+		rest = rest[idx+len(w.Text):]
+	}
+	s.pending[contextID] = rest
+	return words
 }

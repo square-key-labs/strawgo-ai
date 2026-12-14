@@ -4,6 +4,63 @@ All notable changes to Strawgo will be documented in this file.
 
 ## [Unreleased]
 
+## [0.4.0] - 2026-12-14
+
+Pipecat changes through 2026-12-14, a native SIP transport, LLM service extensions, new providers and faster hot paths. Several defaults change: `DefaultPipelineTaskConfig()` turns metrics on; OpenAI Responses, Gemini, Vertex and Sarvam send a per-model reasoning or thinking setting when none is set; Gemini and Vertex treat `gemini-2.5-flash` and `gemini-2.5-pro` as the models Google now serves under those names; Sarvam (LLM, TTS and Realtime STT), Fish Audio, AssemblyAI and SambaNova have new default models; a websocket service that keeps being refused now gives up with a non-fatal error so failover can take over; and the RTVI client serializer no longer turns the remote bot's messages into your pipeline's frames. Nothing here has been run against a live vendor or carrier API; SIP was tested over loopback only.
+
+### Added
+- **Native SIP transport** (`src/transports/sip`, `sip.NewEndpoint`): answer and place calls over UDP, TCP or TLS, as a trunk or with registration, with G.711 over RTP, a jitter buffer, SRTP, DTMF, hold, `Transfer` and `AttendedTransfer` over REFER, hangup headers (also sent on the reply to the far end's BYE) and `Params.RTPTimeout` (30 s by default), which closes a call that receives no RTP or RTCP. Example in `examples/sip`. Adds `github.com/emiago/sipgo`. Never run against a real registrar, PBX or carrier
+- **LLM service extensions** (`llmservice.Extension`, `Service.AddExtension`, `Service.Extensions`): layered features that add system instructions and tools, watch or filter frames and function calls, and observe requests. `llmwithbackend` and the `cancel_<name>` tools now use them; `AddBuiltinTool`, `AppendSystemInstruction` and `AddRequestObserver` still work. Two extensions ship: `turns/user_stop/llm_turn_completion` (the LLM judges whether the user has finished; `aggregators.UserTurnCompletionProcessor` now runs it) and `turns/waitreassurance` (the LLM decides whether to say something while the user waits)
+- **Waiting on background work**: the LLM service broadcasts `BackgroundWorkStartedFrame` and `BackgroundWorkFinishedFrame` around a function call that is not cancelled on interruption. While such work runs the idle timer is off, and `UserAggregatorParams.UserWaitingTimeout` and `OnUserWaiting` (with `UserWaitingFrame` and `UserWaitingTimeoutUpdateFrame`) time the silence instead
+- **Flows**: subflows (`FlowConfig.Flows`, `NodeConfig.Flow` and `ReturnTo`, `flows.Return`), `Metadata` on nodes and functions, and `Config.OnNodeEntered` with a `FlowNodeEnteredFrame` that the RTVI observer sends as `flow-node-entered`
+- **New providers**: Deepgram LLM (`deepgram.NewLLMService` on `/v1/think`; the default `think-fast` requires Deepgram's Model Improvement Program), Deepgram pre-recorded STT (`deepgram.NewSegmentedSTTService`), Deepgram Flux TTS over HTTP (`deepgram.NewFluxHTTPTTSService`), OpenAI Realtime TTS (`openai.NewRealtimeTTSService`), Plivo TTS (`plivo.NewTTSService`, `plivo.NewHTTPTTSService`), Zoom AI TTS (`zoom.NewHTTPTTSService`) and Rime Realtime speech-to-speech (`rime.NewRealtimeLLMService`)
+- **STT**: `TranscriptionFinalizedFrame`, pushed when the vendor confirms an end-of-speech finalize with no text left (Deepgram, Deepgram Flux, AssemblyAI, Soniox), so the turn ends without waiting for the STT timeout; `TranscriptionFrame.Finalized` and `Speaker`, with a diarized transcript pushed as one frame per speaker run (`stt.SpeakerRuns`); `stt.Base.AddTextTransformer` to rewrite transcripts before they are pushed
+- Provider options: Deepgram Flux `VADForceTurnEndpoint` and `ForceEndTurn`; Soniox `EnableReconnect` (resumes a dropped stream without losing audio); AssemblyAI `Mode`; Sarvam Realtime keyterms changed mid-call (`sarvam.RealtimeExtraKeyterms`); Google STT `Encoding` (`LINEAR16`, `MULAW`, `ALAW`); Deepgram `RedactUsage`; `bedrock.LLMConfig.ServiceTier` (or `Extra["service_tier"]`); Gemini Live `Thinking`; OpenAI Realtime `TurnDetection.IdleTimeoutMs`; Sarvam TTS `DictID`, and `pitch`, `loudness` and `temperature` for bulbul:v3 and v4-flash
+- `UserAggregatorParams.UserIdleOnClientConnected` starts the idle timer when a client connects, so a caller who stays quiet at the start is reported idle. Off by default
+- `stt.RequestFinalizer` (a `Finalize` that reports whether a flush request was sent) and `stt.SettingsDeltaApplier` (receives only the changed settings), both optional
+- `pcm.RepeatChannels`, `tts.ResampleReader`, `transforms.ExpandPercentagesReadingZeros` and `VoiceFormatterOptions.PercentageTrailingZeros`
+
+### Changed
+- `DefaultPipelineTaskConfig()` turns on `EnableMetrics` and `EnableUsageMetrics`, so pipelines report TTFB, processing and usage metrics. Set both to `false` for the old behaviour; `strawtest` keeps them off
+- **Reasoning and thinking defaults**: when no reasoning setting is given, the OpenAI Responses provider sends a per-model `reasoning.effort` (GPT-5 and GPT-6 families, `o3`, `o3-pro`), Gemini and Vertex send a per-model `thinkingConfig` (Gemini 2.5 Flash-Lite, Gemini 3 and later, Gemma 4), and Sarvam sends `reasoning_effort`. Set `UseProviderThinkingDefault` to send none
+- **Gemini and Vertex** treat `gemini-2.5-flash` and `gemini-2.5-pro` as `gemini-3.5-flash-lite` and `gemini-3.8-flash`, the models Google serves under those names, and warn when a thinking budget is set for a model that takes a thinking level. Vertex defaults to `gemini-2.5-flash`, so its requests change by default
+- **Default models**: Sarvam LLM `sarvam-105b` on `https://api.sarvam.ai/v2` with the key sent as `api-subscription-key` (was `sarvam-m` on `/v1`; `sarvam-105b-conversations` stays on `/v1`); `sarvam.LLMOptions()` and `sarvam.DefaultLLMBaseURL` are removed (use `DefaultLLMAPIURL`). Sarvam TTS `bulbul:v4-flash` with voice `shubh_en_narration_gentle` (was `bulbul:v3` and `shubh`); a bulbul:v3 voice set without a model keeps `bulbul:v3` and logs a warning. Sarvam Realtime STT `saaras:v4` (was `saaras:v3-realtime`). Fish Audio `s3-pro` (was `s2.1-pro`). SambaNova `gemma-4-31B-it` (was `Meta-Llama-3.3-70B-Instruct`). AssemblyAI `assemblyai-stt-3-7-realtime-agent` (was `u3-rt-pro`), sent with `mode=manual` while the VAD ends turns, so AssemblyAI no longer ends a turn on a short pause
+- **Websocket reconnects** (`reconnect.Session`): a refused connection is retried at once, then twice more 4 s apart, honouring `Retry-After` up to 30 s. A permanent refusal (401, 402, 403) stops at once, and after four other refusals in a row the session stops with a non-fatal `reconnect.GaveUpError` (category `configuration`, or the cause's own permanent category) that marks the service unusable, so a `ServiceSwitcher` fails over. Before, it retried up to `Backoff.MaxAttempts` and then sent a fatal error that cancelled the pipeline. `Backoff` now applies to dropped connections only
+- **RTVI client serializer** (`serializers.NewRTVIClientSerializer`): every RTVI message from the remote bot arrives as an `InputTransportMessageFrame` carrying the decoded JSON, in the order sent. A remote `bot-interrupted`, `bot-started-speaking`, LLM text or function call no longer becomes a frame of your own pipeline
+- **RTVI** speaks protocol 2.4.0. Until `client-ready` arrives, the bot sends messages as it would to a client of its own version. A malformed `raw-audio` or `raw-audio-batch` message gets an `error-response`, and a batch with one bad chunk pushes none of its audio
+- With OpenAI Realtime, Gemini Live or Rime Realtime, the user aggregator adds an `LLMMessagesAppendFrame`'s messages to the context and passes the frame on. The service takes the messages into its session (OpenAI Realtime in their own role, Gemini Live as user text without completing the turn), and the reply comes when the context returns upstream from the assistant aggregator
+- `TurnAnalyzerUserTurnStopStrategy` runs smart-turn analysis off the frame path when driven by the user aggregator, and analyses on `TranscriptionFinalizedFrame` and on the last speaker run of a diarized transcript
+- **Text for speech**: with `ExpandNumbers`, a hyphen or en dash between two standalone numbers is read as "to" (`10-12 people` → "ten to twelve people"; Pipecat keeps the hyphen), and numbers with thousand separators are never read digit by digit. New readings for year spans, percentage and unit ranges, `°C`, `km/h`, `lbs`, `mins`, `$10-$20`, `₹1.5 lakh crore`, sub-cent amounts, Devanagari digits, `9.30 pm`, `9am-5pm` and `1800` or `1860` numbers in any grouping. `1.0%` reads "one percent" unless `PercentageTrailingZeros` is set. `Rs`, `Rs.`, `Re.` and `INR` must start a word and match case
+- `tts.MarkdownFilter` also strips closing `#` runs, rules and blockquote markers, keeps inline code and backslash-escaped characters as written, and leaves `>= 3`, `#1` and a lone `#` or `>` alone
+- MCP: `#/$defs` references in tool input schemas are inlined; a result filter's return value, including an empty one, goes to the model as it is, and the filter is not run on a tool error
+- Sarvam Realtime STT stops after a fatal refusal (invalid key, unavailable model, rejected setting) and reports its error category; rate limits and exhausted credits are still retried
+- An input audio filter whose `Start` fails (WebSocket and WebRTC transports) pushes one non-fatal `ErrorFrame` and passes audio through unfiltered; it was only logged
+- Rime TTS maps Dutch (`nl`) to `nld`
+- The docs mark the OpenAI Speech API TTS (`openai.NewTTSService`) as deprecated: OpenAI shuts its models down on 2027-01-06; use `openai.NewRealtimeTTSService`
+
+### Performance
+- Most HTTP TTS services and `HTTPSmartTurn` share one HTTP connection pool per process (`src/services/httpclient`: 32 idle connections per host, 90 s response-header timeout) when no `HTTPClient` is set; Gemini and Anthropic reuse one client per process instead of one per service
+- HTTP TTS services forward audio as bytes arrive instead of waiting for a full chunk, and a sentence ending in a non-ASCII sentence ender such as `。` or `！` is spoken as soon as it arrives
+- Input audio frames pass straight through TTS services
+- Twilio, Plivo and Telnyx decode inbound media messages without a full JSON parse
+- Lock-free log level checks and processor epoch checks; processor queues release their memory after a burst; `SentenceAggregator` scans only new text; fewer copies and allocations in the WebRTC pacer, Opus decoding and frame metadata reads
+
+### Fixed
+- The assistant aggregator closes an interrupted turn after the spoken words already queued behind the `InterruptionFrame`, so words the user heard stay in the interrupted turn
+- Gemini and Vertex add a trailing `"."` user message when the conversation ends on a model turn and the model can't continue one
+- Gemini Live answers on Gemini 4 and later Live models, which need the Gemini 3 protocol; Gemini 3.8 and later thinking Live models default to `thinkingLevel` `LOW`
+- ElevenLabs TTS no longer plays audio at the wrong speed when the output rate has no ElevenLabs PCM format (such as 12000 Hz); it requests 24000 Hz and resamples
+- AssemblyAI STT reads `error_code` from `Error` messages and sets the error category (1008 authentication, 3006 and 3007 invalid request, 3009 rate limit)
+- Cartesia word timestamps for Chinese, Japanese and Thai keep marks and punctuation with the character before them and the text's own spacing
+- A Sarvam TTS error ends the turn it cut short at once
+- A segmented STT service muted outside a segment drops its pre-roll audio, so speech from while it was muted is never transcribed
+- Deepgram Flux reconnects with the current settings, so updated thresholds survive a reconnect
+- The user idle controller tracks function calls by tool call ID, so an unknown or duplicate result no longer settles a pending call
+- OpenAI Realtime no longer sends an extra `response.create` after an interruption or a reconnect when tool results or appended messages were still waiting for a reply
+
+### Security
+- Upgraded `dompurify` to 3.5.1 (was 3.4.18) in `website/package-lock.json`
+
 ## [0.3.1] - 2026-11-17
 
 Corrections to the Hindi text added in 0.3.0, checked against published sources, and one fix to `llmwithbackend`.

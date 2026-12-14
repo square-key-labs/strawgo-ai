@@ -7,7 +7,10 @@ import (
 	"unicode"
 )
 
-var timeRe = regexp.MustCompile(`\b(\d{1,2})(?::(\d{2}))?(?:\s?([AaPp])\.?\s?([Mm])\.?)?`)
+var (
+	timeRe          = regexp.MustCompile(`\b(\d{1,2})(?:([:.])(\d{2}))?(?:\s?([AaPp])\.?\s?([Mm])\.?)?`)
+	meridiemStartRe = regexp.MustCompile(`^\d{1,2}(?:[:.]\d{2})?\s?[AaPp]\.?\s?[Mm]\b`)
+)
 
 func NormalizeTimes(loc *Locale) Transform {
 	l := orDefault(loc)
@@ -16,9 +19,9 @@ func NormalizeTimes(loc *Locale) Transform {
 	}
 	return Func(func(text string) string {
 		return rewrite(timeRe, text, func(s string, m []int) (string, int, bool) {
-			minutes := group(s, m, 2)
-			meridiem := strings.ToUpper(group(s, m, 3))
-			if minutes == "" && meridiem == "" {
+			minutes := group(s, m, 3)
+			meridiem := strings.ToUpper(group(s, m, 4))
+			if minutes == "" && meridiem == "" || group(s, m, 2) == "." && meridiem == "" {
 				return "", 0, false
 			}
 			end := m[1]
@@ -91,6 +94,9 @@ func NormalizeTimes(loc *Locale) Transform {
 				spoken += " " + l.AM
 			case meridiem == "P":
 				spoken += " " + l.PM
+			}
+			if r := runeAt(s, end); meridiem != "" && (r == '-' || r == '–') && meridiemStartRe.MatchString(s[end+len(string(r)):]) {
+				return spoken + l.RangeJoin, end + len(string(r)), true
 			}
 			if meridiem != "" && s[end-1] == '.' && (end == len(s) || runeAt(s, end) == ' ' && end+1 < len(s) && isUpperStart(s[end+1:])) {
 				end--

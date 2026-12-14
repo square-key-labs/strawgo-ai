@@ -85,6 +85,8 @@ func loggingUserParams() aggregators.UserAggregatorParams {
 | `OnUserTurnStarted` | `func()` | none | Called when a user turn starts. |
 | `OnUserTurnStopped` | `func(text string)` | none | Called with the committed text when a turn ends with text. |
 | `OnUserIdle` | `func()` | none | Called on idle timeout. |
+| `UserWaitingTimeout` | `time.Duration` | 0 (off) | Broadcast `UserWaitingFrame` and call `OnUserWaiting` when the conversation stays quiet this long after the bot finishes while background work is in progress. |
+| `OnUserWaiting` | `func(quietFor time.Duration)` | none | Called on waiting timeout with how long nothing has been said. |
 | `OnUserMuteChanged` | `func(muted bool)` | none | Called when mute strategies mute or unmute the user. |
 | `OnUserBackchannel` | `func(text string)` | none | Called with the text of each user backchannel: one a start strategy classified (see [Backchannels](../guides/turn-taking.md#backchannels-short-acknowledgements)), or a `UserBackchannelFrame` from upstream. Not called while the user is muted. |
 | `EmptyUserTurn` | `*turns.EmptyUserTurnConfig` | nil: `turns.DefaultEmptyUserTurnConfig()` | What to do when a turn ends with no transcript. See [Empty user turns](#empty-user-turns). |
@@ -102,11 +104,13 @@ Which strategies apply, in order:
 | --- | --- |
 | Turn start (a start strategy fires) | If the strategy enables interruptions, the task allows them, and the bot is speaking or a response is pending, broadcast an `InterruptionFrame`. Call `OnUserTurnStarted`. |
 | Final `TranscriptionFrame` | Append its text to the turn. Interim, eager and translation frames are not added. |
+| `TranscriptionFinalizedFrame` | Hand it to the stop strategies and consume it. Dropped while the user is muted. |
 | Turn stop (a stop strategy fires, or the stop timeout) | Join the text; if non-empty, add `llm.User(text)` to the context, broadcast `LLMContextUserTurnFrame`, push `LLMContextFrame` downstream, call `OnUserTurnStopped`. If empty, follow `EmptyUserTurn`; when that does nothing, start the idle timer. |
 | Speculation started (a stop strategy such as `EagerUserTurnStopStrategy` reports an eager end of turn) | Broadcast `LLMContextUserTurnFrame` with `Speculation: true` and push a speculative `LLMContextFrame` built from a copy of the context plus the eager text. The context itself is not changed. Skipped while the active LLM is realtime. |
 | Speculation confirmed at turn stop (and the context has not changed since the speculation started; otherwise it is withdrawn and the LLM runs normally) | Add the final text to the context, broadcast `LLMContextUserTurnFrame`, then broadcast `UserTurnSpeculationConfirmedFrame` instead of pushing `LLMContextFrame`, so the held reply is released and the LLM is not called again. If a `UserTurnResponseCancelFrame` comes back upstream from the LLM after that (the speculative reply asked for a tool call before the confirmation reached it), push `LLMContextFrame` so the turn still gets an answer. |
 | Speculation withdrawn (user speaks again, final text differs, context changed, timeout, `InterruptionFrame`, or the LLM service reports it dropped the speculation) | Broadcast `UserTurnResponseCancelFrame` carrying the speculative context (not for an `InterruptionFrame`, which discards the held reply itself). A cancel naming another speculation is passed on and otherwise ignored. A cancel from the STT without a context gets the current speculative context filled in; the turn is answered normally when it stops. See [Turn-taking: speculative replies](../guides/turn-taking.md#speculative-replies-eager-end-of-turn). |
 | `LLMRunFrame` | Push `LLMContextFrame` downstream. |
+| `LLMMessagesAppendFrame` with a realtime LLM (`IsRealtimeService`) | Add the messages to the context, then pass the frame on: the realtime service takes the messages into its session, or reads them from the context when its conversation is not set up yet, and the paired assistant aggregator runs the LLM if asked without adding them again. A user aggregator without a paired assistant aggregator only passes the frame on. |
 | `LLMMessagesAppendFrame`, `LLMMessagesUpdateFrame`, `LLMMessagesTransformFrame`, `LLMSetToolChoiceFrame` | Apply to the context and consume. If the frame asks to run the LLM, push `LLMContextFrame`. |
 | `LLMSetToolsFrame` | Apply and forward. |
 | `LLMContextFrame` arriving upstream | Push it downstream (the assistant aggregator uses this to re-run the LLM after a tool call). |
@@ -217,7 +221,8 @@ func loggingAssistantParams() aggregators.AssistantAggregatorParams {
 | `TTSStoppedFrame` | Commit a resumed reply (see [Empty user turns](#empty-user-turns)) when its context stops. |
 | `LLMTextFrame`, `TextFrame`, `AggregatedTextFrame` | Collect text, used when no `TTSTextFrame` arrived. |
 | `LLMFullResponseEndFrame`, `LLMAssistantPushAggregationFrame`, `EndFrame` | Commit: add `llm.Assistant(text)`, push `LLMContextFrame` and `LLMContextAssistantTimestampFrame` downstream, broadcast `LLMContextAssistantTurnFrame`, call `OnAssistantTurnStopped(text, false)`. |
-| `InterruptionFrame`, `CancelFrame` | Commit what was collected so far with `interrupted` true. |
+| `InterruptionFrame` | Pass the interruption on, then close the open turn with `interrupted` true once the spoken words (`TTSTextFrame`) already queued behind it are added, so words the user heard stay in the interrupted turn. The turn's `LLMContextFrame`, `LLMContextAssistantTimestampFrame` and `LLMContextAssistantTurnFrame` follow the `InterruptionFrame`. |
+| `CancelFrame` | Commit what was collected so far with `interrupted` true. |
 | `LLMThoughtStartFrame` … `LLMThoughtEndFrame` | Add an assistant `ThoughtPart` when `AppendToContext` was set. |
 | `FunctionCallInProgressFrame` | Add the tool call and a tool result of `IN_PROGRESS`. |
 | `FunctionCallResultFrame` | Replace the result. If the result asks to run the LLM, push `LLMContextFrame` upstream once no sibling call from the same response is pending, the user is not speaking, and the bot has stopped speaking. `Delivery` changes the timing: `interrupt` pushes `InterruptionTaskFrame` upstream when the bot is speaking or a reply is streaming, then runs the LLM when the `InterruptionFrame` arrives; `when_idle` also waits for the user's turn to be answered; `silent` never runs the LLM. Intermediate results (`Properties.IsFinal` false) are added as developer messages. |
@@ -287,7 +292,15 @@ To summarize right away, regardless of the limits, queue `frames.NewLLMSummarize
 func NewUserIdleController(timeout time.Duration, onIdle func()) *UserIdleController
 ```
 
-The user aggregator builds one from `UserIdleTimeout` and `OnUserIdle`; you rarely build it yourself. It starts its timer when the bot stops speaking (or when a user turn ended with no text) and cancels it on user speech, bot speech or function calls in progress. `UserIdleTimeoutUpdateFrame` changes the timeout at run time; 0 or negative turns it off. Methods: `ProcessFrame`, `UserTurnStarted`, `UserTurnStopped`, `WaitForUser`, `WaitingForUser`, `Timeout`, `Stop`.
+The user aggregator builds one from `UserIdleTimeout` and `OnUserIdle`, and sets `UserWaitingTimeout` and `OnUserWaiting` with `SetUserWaiting`; you rarely build it yourself. It times the silence after the bot stops speaking (or after a user turn that ended with no text) and cancels the timer on user or bot speech.
+
+| Silence | Timer | Event |
+| --- | --- | --- |
+| No background work, no function call pending | idle | `UserIdleTimeoutFrame` downstream, `OnUserIdle` |
+| Background work in progress | waiting | `UserWaitingFrame` broadcast, `OnUserWaiting` |
+| A function call pending, no background work | none | the call's result runs the bot |
+
+Background work is what a `BackgroundWorkStartedFrame` announced and no `BackgroundWorkFinishedFrame` with the same `WorkID` has ended. Function calls are tracked by tool call ID, so a result for a call never seen starting, or a duplicate result, settles nothing. Work starting in a quiet conversation replaces the idle timer with the waiting one; the last of it finishing hands back to the idle one. An `LLMMarkerResponseFrame` of kind `silent` starts the timer over. `UserIdleTimeoutUpdateFrame` and `UserWaitingTimeoutUpdateFrame` change the timeouts at run time; 0 or negative turns one off. Methods: `ProcessFrame`, `UserTurnStarted`, `UserTurnStopped`, `WaitForUser`, `WaitingForUser`, `FunctionCallsInProgress`, `BackgroundWorkInProgress`, `Timeout`, `WaitingTimeout`, `SetUserWaiting`, `Stop`.
 
 A separate processor with the same purpose, `processors.UserIdleController`, is described in the [processors reference](processors.md#in-package-processors). The [turn-taking guide](../guides/turn-taking.md) shows how to re-prompt or hang up on idle.
 
@@ -363,6 +376,8 @@ This lets the LLM itself judge whether the user has finished. The system prompt 
 | `IncompleteLongTimeout` | `time.Duration` | 10 s | After the long-incomplete marker, wait this long, then re-prompt. |
 | `IncompleteShortPrompt` | `string` | built-in "encourage them to continue" prompt | System message appended (upstream, with `RunLLM`) on short timeout. |
 | `IncompleteLongPrompt` | `string` | built-in "friendly check-in" prompt | System message appended on long timeout. |
+
+The processor runs the [`llm_turn_completion` extension](turns.md#llm-turn-completion) outside the LLM service; attaching the extension to the service does the same without a separate processor or a wrapped prompt.
 
 Behaviour: the marker and any incomplete reply are pushed as `LLMTextFrame`s with `SkipTTS` set, so they reach the context but are not spoken; text after the complete marker is spoken. An interruption cancels the timer. If a response has no marker, the buffered text is pushed anyway with a warning.
 

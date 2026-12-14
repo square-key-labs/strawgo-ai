@@ -44,6 +44,8 @@ func DefaultPipelineTaskConfig() *PipelineTaskConfig {
 		TurnStrategies:      turns.UserTurnStrategies{},
 		AudioInSampleRate:   16000,
 		AudioOutSampleRate:  24000,
+		EnableMetrics:       true,
+		EnableUsageMetrics:  true,
 		CancelOnIdleTimeout: true,
 		CancelTimeout:       5 * time.Second,
 	}

@@ -37,7 +37,7 @@ func ExpandPhoneNumbers(loc *Locale) Transform {
 	return Func(func(text string) string {
 		for _, p := range l.PhonePatterns {
 			text = rewrite(p.Pattern, text, func(s string, m []int) (string, int, bool) {
-				if isDigit(runeBefore(s, m[0])) || isDigit(runeAt(s, m[1])) || moneyAround(s, m[0], m[1]) {
+				if isDigit(runeBefore(s, m[0])) || isDigit(runeAt(s, m[1])) || afterDecimalPoint(s, m[0]) || moneyAround(s, m[0], m[1]) {
 					return "", 0, false
 				}
 				digits := onlyDigits(s[m[0]:m[1]])
@@ -117,4 +117,8 @@ func codeLike(token string) bool {
 		}
 	}
 	return alnum >= 3 && digits > 0
+}
+
+func afterDecimalPoint(s string, i int) bool {
+	return runeBefore(s, i) == '.' && isDigit(runeBefore(s, i-1))
 }

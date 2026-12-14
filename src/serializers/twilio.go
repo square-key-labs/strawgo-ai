@@ -180,6 +180,9 @@ func (s *TwilioFrameSerializer) SerializePlaybackAck(correlationID string) (Mess
 }
 
 func (s *TwilioFrameSerializer) Deserialize(msg Message) (frames.Frame, error) {
+	if raw, ok := scanMediaPayload(msg.Data); ok {
+		return s.wire.decode(raw)
+	}
 	var m twilioMessage
 	if err := json.Unmarshal(msg.Data, &m); err != nil {
 		return nil, fmt.Errorf("twilio: %w", err)

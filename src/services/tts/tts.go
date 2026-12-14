@@ -1,6 +1,7 @@
 package tts
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
@@ -26,8 +27,10 @@ const (
 )
 
 type Word struct {
-	Text  string
-	Start time.Duration
+	Text       string
+	Start      time.Duration
+	End        time.Duration
+	OwnSpacing bool
 }
 
 type Sink interface {
@@ -265,6 +268,8 @@ func (b *Base) HandleFrame(ctx context.Context, frame frames.Frame, direction fr
 	case *frames.TTSSpeakFrame:
 		b.speakAlone(ctx, f.Text)
 		return nil
+	case *frames.AudioFrame:
+		return b.PushFrame(f, direction)
 	case *frames.TTSUpdateSettingsFrame:
 		if f.Service != nil && f.Service.Name() != b.Name() {
 			return b.pb.pass(f)
@@ -446,7 +451,9 @@ func (b *Base) speak(ctx context.Context, id, text string) {
 	}
 	if b.http != nil {
 		began := time.Now()
+		b.pb.beginRequest(id)
 		b.synthesizeHTTP(ctx, id, text)
+		b.pb.endRequest(id)
 		if cfg.EnableMetrics {
 			b.emitMetrics(frames.ProcessingMetricsData{MetricsBase: b.metricsBase(), Value: time.Since(began)})
 		}
@@ -478,12 +485,20 @@ func (b *Base) synthesizeHTTP(ctx context.Context, id, text string) {
 		return
 	}
 	defer body.Close()
-	size := b.chunkBytes()
+	buf := make([]byte, b.chunkBytes())
+	held := 0
 	for {
-		buf := make([]byte, size)
-		n, err := io.ReadFull(body, buf)
-		if n > 0 && !b.pb.addAudio(id, buf[:n]) {
-			return
+		n, err := body.Read(buf[held:])
+		held += n
+		ready := held
+		if err == nil {
+			ready -= held % b.opts.BytesPerSample
+		}
+		if ready > 0 {
+			if !b.pb.addAudio(id, bytes.Clone(buf[:ready])) {
+				return
+			}
+			held = copy(buf, buf[ready:held])
 		}
 		if err != nil {
 			if !errors.Is(err, io.EOF) && !errors.Is(err, io.ErrUnexpectedEOF) && ctx.Err() == nil {
@@ -535,7 +550,11 @@ func (s sink) Audio(contextID string, audio []byte) {
 
 func (s sink) Words(contextID string, words []Word) {
 	for _, w := range words {
-		f := frames.NewTTSTextFrame(w.Text, frames.TextTypeWord, contextID)
+		textType := frames.TextTypeWord
+		if w.OwnSpacing {
+			textType = frames.TextTypeToken
+		}
+		f := frames.NewTTSTextFrame(w.Text, textType, contextID)
 		f.WillBeSpoken = true
 		f.SetMetadata("word_start_time", w.Start.Seconds())
 		if !s.b.pb.addFrame(contextID, f) {

@@ -55,6 +55,7 @@ Strawgo is a Go framework for real-time voice agents: programs that listen to a 
 - [Telephony providers](guides/telephony-providers.md): Telnyx, Plivo, Exotel, Vonage, Asterisk, Genesys, Jambonz, DTMF, auto hang-up.
 - [Call control](guides/call-control.md): transfer a live call to a person or number, and ready-made `transfer_call`, `end_call` and `send_dtmf` LLM tools.
 - [WebRTC](guides/webrtc.md): browser calls with the Pion-based handler.
+- [SIP](guides/sip.md): answer and place SIP calls directly (trunk or registration, G.711, SRTP, DTMF, REFER).
 - [RTVI](guides/rtvi.md): the RTVI client protocol for web and mobile front ends.
 - [WebSocket client](guides/websocket-client.md): dial out to a WebSocket media server.
 - [Audio](guides/audio.md): sample rates, resampling, mixers, filters, DTMF tones.

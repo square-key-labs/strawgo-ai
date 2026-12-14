@@ -114,6 +114,33 @@ func TestTwilioEmptyAndBadMediaPayloads(t *testing.T) {
 	}
 }
 
+func TestTwilioMediaFastPathMatchesJSON(t *testing.T) {
+	s := twilioStarted(t, TwilioConfig{})
+	s.SetNativeAudioInput(true)
+	for _, tc := range []struct {
+		name, msg    string
+		audio, fails bool
+	}{
+		{"provider envelope", `{"event":"media","sequenceNumber":"3","media":{"track":"inbound","chunk":"1","timestamp":"5","payload":"/38AgA=="},"streamSid":"MZ1"}`, true, false},
+		{"numbers and literals", `{"event":"media","sequenceNumber":0,"x":-1.5,"y":null,"media":{"chunk":0,"payload":"/38AgA=="},"z":true}`, true, false},
+		{"spaced envelope", `{"event":"media", "media": {"payload": "/38AgA=="}}`, true, false},
+		{"malformed", `{"event":"media","media":{"payload":"AAAA"}, NOT VALID JSON}`, false, true},
+		{"trailing garbage", `{"event":"media","media":{"payload":"AAAA"}}}`, false, true},
+		{"payload outside media", `{"event":"media","custom":{"payload":"AAAA"}}`, false, false},
+		{"payload nested in media", `{"event":"media","media":{"x":{"payload":"AAAA"}}}`, false, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f, err := s.Deserialize(Text(tc.msg))
+			if tc.fails != (err != nil) {
+				t.Fatalf("err = %v", err)
+			}
+			if _, ok := f.(*frames.AudioFrame); ok != tc.audio {
+				t.Fatalf("frame = %T", f)
+			}
+		})
+	}
+}
+
 func TestTwilioOutboundAudioAtWireRate(t *testing.T) {
 	s := twilioStarted(t, TwilioConfig{})
 	pcm := tonePCM(160, 8000, 440, 8000)
@@ -670,5 +697,31 @@ func TestTelnyxTransferRefusedConnectionLeavesHangupArmed(t *testing.T) {
 	}
 	if err := s.Hangup(context.Background()); err == nil {
 		t.Fatal("hang-up was skipped after a transfer that never left")
+	}
+}
+
+func TestTwilioInboundMediaRawShapes(t *testing.T) {
+	s := twilioStarted(t, TwilioConfig{})
+	pcm := tonePCM(160, 8000, 440, 8000)
+	p := b64(mustEncode(t, pcm, audio.CodecMulaw))
+	escaped := strings.ReplaceAll(p, "/", `\/`)
+	for _, raw := range []string{
+		`{"event":"media","sequenceNumber":"4","media":{"track":"inbound","chunk":"2","payload":"` + p + `"},"streamSid":"MZ1"}`,
+		`{"event":"media","media":{"payload":"` + escaped + `"}}`,
+		`{ "event": "media", "media": { "payload": "` + p + `" } }`,
+		`{"streamSid":"MZ1","event":"media","media":{"payload":"` + p + `"}}`,
+	} {
+		f, err := s.Deserialize(Text(raw))
+		af := audioFrame(t, f, err)
+		if af.Metadata()["codec"] != audio.CodecLinear16 {
+			t.Fatalf("%s: codec = %v", raw, af.Metadata()["codec"])
+		}
+		assertClosePCM(t, af.Data, pcm, 300)
+	}
+	if f, err := s.Deserialize(Text(`{"event":"mediaX","media":{"payload":"` + p + `"}}`)); f != nil || err != nil {
+		t.Fatalf("unknown event = %v, %v", f, err)
+	}
+	if _, err := s.Deserialize(Text(`{"event":"media","media":{"payload":"!!!!"}}`)); err == nil {
+		t.Fatal("bad base64 accepted")
 	}
 }

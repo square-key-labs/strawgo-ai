@@ -92,6 +92,10 @@ func (s *SpeechTimeoutUserTurnStopStrategy) ShouldStop(frame any) bool {
 		s.finalized = false
 	case name == "TranscriptionFrame":
 		s.handleTranscription(frame, now)
+	case name == "TranscriptionFinalizedFrame":
+		s.finalized = true
+		s.sttDone = true
+		s.sttAt = time.Time{}
 	}
 
 	return s.ready()
@@ -107,8 +111,8 @@ func (s *SpeechTimeoutUserTurnStopStrategy) handleTranscription(frame any, now t
 		return
 	}
 	s.hasText = true
-	s.finalized = true
-	if !s.sttDone {
+	if !moreRunsFollow(frame) {
+		s.finalized = true
 		s.sttDone = true
 		s.sttAt = time.Time{}
 	}
@@ -116,7 +120,7 @@ func (s *SpeechTimeoutUserTurnStopStrategy) handleTranscription(frame any, now t
 		return
 	}
 	if !s.vadSpeaking && !s.vadStopped {
-		s.sttDone = true
+		s.sttDone = !moreRunsFollow(frame)
 		s.startUserSpeechTimer(now)
 		s.expire(now)
 	}

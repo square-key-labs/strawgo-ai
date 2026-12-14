@@ -7,11 +7,14 @@ import (
 	"fmt"
 	"math/rand/v2"
 	"net/http"
+	"strconv"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
 
 	"github.com/gorilla/websocket"
+	"github.com/square-key-labs/strawgo-ai/src/frames"
 	"github.com/square-key-labs/strawgo-ai/src/logger"
 )
 
@@ -298,6 +301,7 @@ func (s *Session) report(err error, fatal bool) {
 func (s *Session) run(ctx context.Context) {
 	defer close(s.done)
 	failures := 0
+	handshakeFailures := 0
 	for {
 		if s.stopping() || ctx.Err() != nil {
 			return
@@ -310,17 +314,19 @@ func (s *Session) run(ctx context.Context) {
 			if s.stopping() || ctx.Err() != nil {
 				return
 			}
-			failures++
-			if s.cfg.Backoff.MaxAttempts > 0 && failures >= s.cfg.Backoff.MaxAttempts {
-				s.report(fmt.Errorf("connection failed after %d attempts: %w", failures, err), true)
+			handshakeFailures++
+			if handshakeFailures >= maxHandshakeFailures || frames.ClassifyError(err).IsPermanent() {
+				s.report(&GaveUpError{Attempts: handshakeFailures, Err: err}, false)
 				return
 			}
-			s.report(fmt.Errorf("connection attempt %d failed: %w", failures, err), false)
-			if !s.sleep(ctx, s.cfg.Backoff.Delay(failures)) {
+			wait := handshakeDelay(handshakeFailures, err)
+			s.report(fmt.Errorf("connection attempt %d failed, next one in %v: %w", handshakeFailures, wait, err), false)
+			if !s.sleep(ctx, wait) {
 				return
 			}
 			continue
 		}
+		handshakeFailures = 0
 		s.connected.Store(true)
 		connectedAt := time.Now()
 		err = s.serve(ctx, conn)
@@ -352,6 +358,43 @@ func (s *Session) run(ctx context.Context) {
 
 const minStableConnection = 5 * time.Second
 
+const (
+	maxHandshakeFailures = 4
+	maxRetryAfter        = 30 * time.Second
+)
+
+var handshakeWait = 4 * time.Second
+
+func handshakeDelay(failures int, err error) time.Duration {
+	var wait time.Duration
+	if failures > 1 {
+		wait = handshakeWait
+	}
+	var hs *HandshakeError
+	if errors.As(err, &hs) {
+		wait = max(wait, min(hs.RetryAfter, maxRetryAfter))
+	}
+	return wait
+}
+
+type GaveUpError struct {
+	Attempts int
+	Err      error
+}
+
+func (e *GaveUpError) Error() string {
+	return fmt.Sprintf("connection failed %d times in a row: %v", e.Attempts, e.Err)
+}
+
+func (e *GaveUpError) Unwrap() error { return e.Err }
+
+func (e *GaveUpError) ErrorCategory() frames.ErrorCategory {
+	if c := frames.ClassifyError(e.Err); c.IsPermanent() {
+		return c
+	}
+	return frames.ErrorCategoryConfiguration
+}
+
 func (s *Session) sleep(ctx context.Context, d time.Duration) bool {
 	t := time.NewTimer(d)
 	defer t.Stop()
@@ -380,7 +423,7 @@ func (s *Session) dial(ctx context.Context) (*websocket.Conn, error) {
 	}
 	if err != nil {
 		if resp != nil {
-			return nil, &HandshakeError{StatusCode: resp.StatusCode, Err: err}
+			return nil, &HandshakeError{StatusCode: resp.StatusCode, RetryAfter: retryAfter(resp.Header), Err: err}
 		}
 		return nil, fmt.Errorf("dial: %w", err)
 	}
@@ -389,7 +432,16 @@ func (s *Session) dial(ctx context.Context) (*websocket.Conn, error) {
 
 type HandshakeError struct {
 	StatusCode int
+	RetryAfter time.Duration
 	Err        error
+}
+
+func retryAfter(h http.Header) time.Duration {
+	n, err := strconv.ParseUint(strings.TrimSpace(h.Get("Retry-After")), 10, 32)
+	if err != nil {
+		return 0
+	}
+	return time.Duration(n) * time.Second
 }
 
 func (e *HandshakeError) Error() string {

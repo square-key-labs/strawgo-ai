@@ -192,3 +192,78 @@ func TestSpeechTimeoutWithTurnAnalyzerStopsOnTranscriptWithoutVAD(t *testing.T) 
 		t.Fatalf("expected stop for a transcript the VAD never saw")
 	}
 }
+
+func TestSpeechTimeoutTranscriptionFinalizedEndsSTTWait(t *testing.T) {
+	strategy := user_stop.NewSpeechTimeoutUserTurnStopStrategy(20 * time.Millisecond)
+	strategy.SetTTFSP99Latency(10 * time.Second)
+	strategy.ShouldStop(frames.NewUserStartedSpeakingFrame())
+	strategy.ShouldStop(frames.NewTranscriptionFrame("hello", true))
+	strategy.ShouldStop(frames.NewInterimTranscriptionFrame("hello the", ""))
+	strategy.ShouldStop(frames.NewUserStoppedSpeakingFrame())
+	strategy.ShouldStop(frames.NewTranscriptionFinalizedFrame())
+	deadline, ok := strategy.NextDeadline()
+	if !ok || time.Until(deadline) > time.Second {
+		t.Fatalf("expected only the user speech timer to remain, deadline in %v", time.Until(deadline))
+	}
+	time.Sleep(time.Until(deadline) + 5*time.Millisecond)
+	if !strategy.ShouldStop(nil) {
+		t.Fatalf("expected the confirmation to end the turn without waiting for the STT timeout")
+	}
+}
+
+func speakerRun(text, speaker string, finalized bool) *frames.TranscriptionFrame {
+	f := frames.NewTranscriptionFrame(text, true)
+	f.Speaker = &frames.TranscriptionSpeaker{Label: speaker}
+	f.Finalized = finalized
+	return f
+}
+
+func finalizedTranscript(text string) *frames.TranscriptionFrame {
+	f := frames.NewTranscriptionFrame(text, true)
+	f.Finalized = true
+	return f
+}
+
+func TestSpeechTimeoutWaitsForTheFinalizedSpeakerRun(t *testing.T) {
+	strategy := user_stop.NewSpeechTimeoutUserTurnStopStrategy(20 * time.Millisecond)
+	strategy.SetTTFSP99Latency(10 * time.Second)
+	strategy.ShouldStop(frames.NewUserStartedSpeakingFrame())
+	strategy.ShouldStop(frames.NewUserStoppedSpeakingFrame())
+	time.Sleep(30 * time.Millisecond)
+	if strategy.ShouldStop(speakerRun("hi there", "0", false)) {
+		t.Fatalf("expected the first speaker run to leave the turn open")
+	}
+	if !strategy.ShouldStop(speakerRun("hello", "1", true)) {
+		t.Fatalf("expected the finalized speaker run to end the turn")
+	}
+}
+
+func TestSpeechTimeoutUnfinalizedTranscriptEndsSTTWaitAfterAFinalizedTurn(t *testing.T) {
+	strategy := user_stop.NewSpeechTimeoutUserTurnStopStrategy(20 * time.Millisecond)
+	strategy.SetTTFSP99Latency(10 * time.Second)
+	strategy.ShouldStop(frames.NewUserStartedSpeakingFrame())
+	strategy.ShouldStop(frames.NewUserStoppedSpeakingFrame())
+	strategy.ShouldStop(finalizedTranscript("first"))
+	waitDeadline(t, strategy)
+	if !strategy.ShouldStop(nil) {
+		t.Fatalf("expected the finalized transcript to end the first turn")
+	}
+	strategy.HandleUserTurnStopped()
+
+	strategy.ShouldStop(frames.NewUserStartedSpeakingFrame())
+	strategy.ShouldStop(frames.NewUserStoppedSpeakingFrame())
+	time.Sleep(30 * time.Millisecond)
+	if !strategy.ShouldStop(frames.NewTranscriptionFrame("second", true)) {
+		t.Fatalf("expected an unfinalized final transcript to end the second turn without the STT wait")
+	}
+}
+
+func TestSpeechTimeoutWithoutVADWaitsForTheFinalizedSpeakerRun(t *testing.T) {
+	strategy := user_stop.NewSpeechTimeoutUserTurnStopStrategy(0)
+	if strategy.ShouldStop(speakerRun("first speaker", "0", false)) {
+		t.Fatalf("expected an unfinalized speaker run to leave the turn open")
+	}
+	if !strategy.ShouldStop(frames.NewTranscriptionFinalizedFrame()) {
+		t.Fatalf("expected the finalization to end the turn")
+	}
+}

@@ -479,6 +479,8 @@ func (s Script) Run(ctx context.Context) Result {
 	if cfg == nil {
 		cfg = pipeline.DefaultPipelineTaskConfig()
 		cfg.CancelOnIdleTimeout = false
+		cfg.EnableMetrics = false
+		cfg.EnableUsageMetrics = false
 	}
 	ss := &session{
 		script:  s,

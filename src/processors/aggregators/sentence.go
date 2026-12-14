@@ -4,6 +4,7 @@ import (
 	"context"
 	"strings"
 	"unicode"
+	"unicode/utf8"
 
 	"github.com/square-key-labs/strawgo-ai/src/frames"
 	"github.com/square-key-labs/strawgo-ai/src/logger"
@@ -113,12 +114,15 @@ func (s *SentenceAggregator) processText(text string) error {
 	}
 
 	// SENTENCE mode: buffer and extract complete sentences
+	start := s.buffer.Len()
 	s.buffer.WriteString(text)
 
 	// Extract complete sentences
-	sentences, remainder := extractSentences(s.buffer.String())
-	s.buffer.Reset()
-	s.buffer.WriteString(remainder)
+	sentences, remainder := extractSentences(s.buffer.String(), start)
+	if len(sentences) > 0 {
+		s.buffer.Reset()
+		s.buffer.WriteString(remainder)
+	}
 
 	// Push complete sentences downstream
 	for _, sentence := range sentences {
@@ -182,62 +186,41 @@ var abbreviations = map[string]bool{
 // extractSentences splits text into complete sentences and remainder.
 // Handles common sentence-ending punctuation while avoiding false positives
 // from abbreviations (Dr., Mr., etc.) and numbers ($29.95).
-func extractSentences(text string) ([]string, string) {
+func extractSentences(text string, start int) ([]string, string) {
 	var sentences []string
-	var currentSentence strings.Builder
+	cut := 0
+	for i := start; i < len(text); {
+		r, size := utf8.DecodeRuneInString(text[i:])
+		end := i + size
+		i = end
+		if !sentenceEnders[r] {
+			continue
+		}
+		current := text[cut:end]
 
-	runes := []rune(text)
-	for i := 0; i < len(runes); i++ {
-		r := runes[i]
-		currentSentence.WriteRune(r)
-
-		if sentenceEnders[r] {
-			current := currentSentence.String()
-
-			// Check for abbreviations
-			isAbbreviation := false
-			for abbr := range abbreviations {
-				if strings.HasSuffix(current, abbr) {
-					isAbbreviation = true
-					break
-				}
+		// Check for abbreviations
+		isAbbreviation := false
+		for abbr := range abbreviations {
+			if strings.HasSuffix(current, abbr) {
+				isAbbreviation = true
+				break
 			}
+		}
 
-			// Check for decimal numbers (e.g., "29.95")
-			if r == '.' && i+1 < len(runes) && unicode.IsDigit(runes[i+1]) {
-				continue // Not end of sentence
-			}
+		next, _ := utf8.DecodeRuneInString(text[end:])
 
-			// Check for currency/number patterns (e.g., "$29.95")
-			if r == '.' && i > 0 {
-				prevIdx := i - 1
-				hasDigitBefore := false
-				for prevIdx >= 0 && (unicode.IsDigit(runes[prevIdx]) || runes[prevIdx] == ',' || runes[prevIdx] == '$' || runes[prevIdx] == '€' || runes[prevIdx] == '£') {
-					if unicode.IsDigit(runes[prevIdx]) {
-						hasDigitBefore = true
-					}
-					prevIdx--
-				}
-				if hasDigitBefore && i+1 < len(runes) && unicode.IsDigit(runes[i+1]) {
-					continue // Part of a number
-				}
-			}
+		// Check for decimal numbers (e.g., "29.95")
+		if r == '.' && end < len(text) && unicode.IsDigit(next) {
+			continue // Not end of sentence
+		}
 
-			if !isAbbreviation {
-				// Check if at end of text or followed by space/newline
-				if i == len(runes)-1 {
-					// End of text - this is a complete sentence
-					sentences = append(sentences, currentSentence.String())
-					currentSentence.Reset()
-				} else if i+1 < len(runes) && (unicode.IsSpace(runes[i+1]) || runes[i+1] == '\n') {
-					// Followed by space - likely end of sentence
-					sentences = append(sentences, currentSentence.String())
-					currentSentence.Reset()
-				}
-			}
+		// Check if at end of text or followed by space/newline
+		if !isAbbreviation && (end == len(text) || unicode.IsSpace(next)) {
+			sentences = append(sentences, current)
+			cut = end
 		}
 	}
 
 	// Return sentences and any remaining incomplete text
-	return sentences, currentSentence.String()
+	return sentences, text[cut:]
 }

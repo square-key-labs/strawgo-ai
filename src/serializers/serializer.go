@@ -373,16 +373,19 @@ func inputAudio(pcm []byte, sampleRate int) *frames.AudioFrame {
 func audioFramePCM(rs *audio.Resampler, frame frames.Frame, outRate int) ([]byte, int, bool, error) {
 	var data []byte
 	var rate int
-	var meta map[string]interface{}
+	var hasMeta bool
 	switch f := frame.(type) {
 	case *frames.TTSAudioFrame:
-		data, rate, meta = f.Data, f.SampleRate, f.Metadata()
+		data, rate, hasMeta = f.Data, f.SampleRate, f.HasMetadata()
 	case *frames.AudioFrame:
-		data, rate, meta = f.Data, f.SampleRate, f.Metadata()
+		data, rate, hasMeta = f.Data, f.SampleRate, f.HasMetadata()
 	default:
 		return nil, 0, false, nil
 	}
-	codec, _ := meta["codec"].(string)
+	var codec string
+	if hasMeta {
+		codec, _ = frame.Metadata()["codec"].(string)
+	}
 	pcm, err := audio.DecodePCM16(nil, data, codec)
 	if err != nil {
 		return nil, 0, true, err
@@ -497,4 +500,107 @@ func appendJSONString(dst []byte, s string) []byte {
 
 func decodeBase64(s string) ([]byte, error) {
 	return base64.StdEncoding.DecodeString(s)
+}
+
+var mediaEventPrefix = []byte(`{"event":"media",`)
+
+func scanMediaPayload(data []byte) ([]byte, bool) {
+	if !bytes.HasPrefix(data, mediaEventPrefix) {
+		return nil, false
+	}
+	payload, end, ok := scanObject(data, len(mediaEventPrefix), true)
+	if !ok || end != len(data) || len(payload) == 0 {
+		return nil, false
+	}
+	raw := make([]byte, base64.StdEncoding.DecodedLen(len(payload)))
+	n, err := base64.StdEncoding.Decode(raw, payload)
+	if err != nil {
+		return nil, false
+	}
+	return raw[:n], true
+}
+
+func scanObject(data []byte, i int, top bool) (payload []byte, end int, ok bool) {
+	for {
+		var key, val []byte
+		key, i, ok = scanString(data, i)
+		if !ok || i >= len(data) || data[i] != ':' {
+			return nil, 0, false
+		}
+		i++
+		switch {
+		case top && string(key) == "media" && i < len(data) && data[i] == '{':
+			val, i, ok = scanObject(data, i+1, false)
+		case !top && string(key) == "payload":
+			val, i, ok = scanString(data, i)
+		default:
+			i, ok = scanScalar(data, i)
+		}
+		if !ok || i >= len(data) || (val != nil && payload != nil) {
+			return nil, 0, false
+		}
+		if val != nil {
+			payload = val
+		}
+		switch data[i] {
+		case '}':
+			return payload, i + 1, true
+		case ',':
+			i++
+		default:
+			return nil, 0, false
+		}
+	}
+}
+
+func scanString(data []byte, i int) ([]byte, int, bool) {
+	if i >= len(data) || data[i] != '"' {
+		return nil, 0, false
+	}
+	for j := i + 1; j < len(data); j++ {
+		switch c := data[j]; {
+		case c == '"':
+			return data[i+1 : j], j + 1, true
+		case c == '\\' || c < 0x20:
+			return nil, 0, false
+		}
+	}
+	return nil, 0, false
+}
+
+func scanScalar(data []byte, i int) (int, bool) {
+	if i >= len(data) {
+		return 0, false
+	}
+	if data[i] == '"' {
+		_, end, ok := scanString(data, i)
+		return end, ok
+	}
+	for _, lit := range [...]string{"true", "false", "null"} {
+		if bytes.HasPrefix(data[i:], []byte(lit)) {
+			return i + len(lit), true
+		}
+	}
+	j := i
+	if data[j] == '-' {
+		j++
+	}
+	digits := func() int {
+		start := j
+		for j < len(data) && data[j] >= '0' && data[j] <= '9' {
+			j++
+		}
+		return j - start
+	}
+	n := digits()
+	if n == 0 || (n > 1 && data[j-n] == '0') {
+		return 0, false
+	}
+	if j < len(data) && data[j] == '.' {
+		j++
+		if digits() == 0 {
+			return 0, false
+		}
+	}
+	return j, true
 }

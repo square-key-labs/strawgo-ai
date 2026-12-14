@@ -382,6 +382,31 @@ func TestSplitSentencesKeepsAbbreviations(t *testing.T) {
 	}
 }
 
+func TestSplitSentencesTurkishAndPolishAbbreviations(t *testing.T) {
+	for _, tc := range [][]string{
+		{"Kartınızın 3. taksiti yarın ödenecek.", "Başka bir sorunuz var mı?"},
+		{"Randevunuz Doç. Dr. Ayşe Kaya ile yarın.", "Lütfen erken gelin."},
+		{"Kartınız Bağdat Cad. No: 12 adresine gönderildi.", "Yarın elinizde olur."},
+		{"Spotkanie 5 maja 2026 r. o godz. 10 w biurze.", "Proszę być wcześniej."},
+		{"Please close the door.", "Then sit down."},
+		{"Mein Gate is 3.", "Then board."},
+	} {
+		if got := SplitSentences(strings.Join(tc, " ")); strings.Join(got, "|") != strings.Join(tc, "|") {
+			t.Fatalf("sentences = %q", got)
+		}
+	}
+}
+
+func TestOrdinalWaitsForNextWord(t *testing.T) {
+	p := newFakeTTS()
+	r := newRig(t, NewStreaming("tts", p, Options{}), nil)
+	llmTurn(r, "Kartınızın 3. ", "taksiti yarın ödenecek. ", "Başka bir sorunuz var mı?")
+	r.down.waitFor(t, "llm end", atLeast[*frames.LLMFullResponseEndFrame](1))
+	if got := strings.Join(spokenTexts(p), "|"); got != "Kartınızın 3. taksiti yarın ödenecek.|Başka bir sorunuz var mı?" {
+		t.Fatalf("speaks = %q", got)
+	}
+}
+
 func TestTextFrameOutsideTurnSpokenImmediately(t *testing.T) {
 	p := newFakeTTS()
 	r := newRig(t, NewStreaming("tts", p, Options{}), nil)
@@ -1097,5 +1122,200 @@ func TestTTFBReportedWhenFirstAudioArrivesAfterStopTimeout(t *testing.T) {
 	fs := r.down.snapshot()
 	if got := len(metrics[frames.TTFBMetricsData](fs)); got != 1 {
 		t.Fatalf("TTFB metrics = %d, want 1", got)
+	}
+}
+
+type slowHTTPProvider struct {
+	delays map[string]time.Duration
+}
+
+func (h slowHTTPProvider) Synthesize(ctx context.Context, req Request) (io.ReadCloser, error) {
+	select {
+	case <-time.After(h.delays[req.Text]):
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	}
+	return io.NopCloser(bytes.NewReader(make([]byte, 320))), nil
+}
+
+func TestHTTPContextStaysOpenWhileSentenceSynthesizes(t *testing.T) {
+	hp := slowHTTPProvider{delays: map[string]time.Duration{"Second one.": 600 * time.Millisecond}}
+	r := newRig(t, NewHTTP("http-tts", hp, Options{SampleRate: 8000, StopTimeout: 200 * time.Millisecond}), nil)
+	llmTurn(r, "First one. Second one.")
+	fs := r.down.waitFor(t, "llm end", atLeast[*frames.LLMFullResponseEndFrame](1))
+	want := "llm-start|started|audio|text:First one.|audio|text:Second one.|stopped|llm-end"
+	if got := strings.Join(relevant(fs), "|"); got != want {
+		t.Fatalf("frames\n got %s\nwant %s", got, want)
+	}
+}
+
+func TestMarkdownFilterUpstreamCases(t *testing.T) {
+	cases := map[string]string{
+		"# Title #":                        "Title",
+		"###### Title ######":              "Title",
+		"a-b \ue0010\ue002":                "a-b \ue0010\ue002",
+		"## Subtitle ###":                  "Subtitle",
+		"## Title ##\n\nBody":              "Title\n\nBody",
+		"## Title ##  \r\nBody":            "Title\r\nBody",
+		"## ##":                            "",
+		"#\nBody":                          "#\nBody",
+		"#\r\nBody":                        "#\r\nBody",
+		"## Title   ":                      "Title",
+		"# Press `#`":                      "Press #",
+		"# **Title ##**":                   "Title ##",
+		"# [Press #](https://example.com)": "Press #",
+		"# - item ##":                      "item",
+		"## C#":                            "C#",
+		"## Title#":                        "Title#",
+		`## Literal \#`:                    "Literal #",
+		"#hashtag":                         "#hashtag",
+		"####### Literal ##":               "####### Literal ##",
+		"Text # Title ##":                  "Text # Title ##",
+		"> ## Quoted ##":                   "Quoted",
+		"> A quote.":                       "A quote.",
+		"> **Note:** a quote.":             "Note: a quote.",
+		"> - item one\n> - item two":       "item one\nitem two",
+		"> # Heading":                      "Heading",
+		"> > Nested quote.":                "Nested quote.",
+		">> Nested quote.":                 "Nested quote.",
+		"> 1. First":                       "1. First",
+		"> a\n>\n> b":                      "a\n\nb",
+		"> a\r\n> b":                       "a\r\nb",
+		"a > b":                            "a > b",
+		"5 >= 3":                           "5 >= 3",
+		"Set my\\_var\\_name first":        "Set my_var_name first",
+		"Use \\_init\\_ here":              "Use _init_ here",
+		"\\# Not a heading":                "# Not a heading",
+		"\\- Not a bullet":                 "- Not a bullet",
+		"\\[Not a link\\](x)":              "[Not a link](x)",
+		"Keep \\~\\~this\\~\\~":            "Keep ~~this~~",
+		"A \\\\ backslash":                 "A \\ backslash",
+		"Code `a\\_b` stays":               "Code a\\_b stays",
+		"C:\\Users\\me":                    "C:\\Users\\me",
+		"**Great question!**":              "Great question!",
+		"**Note: _this matters!_**":        "Note: this matters!",
+		"I loved *Oklahoma!*.":             "I loved Oklahoma!.",
+		"This is __really__ important.":    "This is really important.",
+		"__Note__ the fee is 5 dollars":    "Note the fee is 5 dollars",
+		"__init__":                         "init",
+		"__bold__ text":                    "bold text",
+		">= 3 items":                       ">= 3 items",
+		">":                                ">",
+		"#":                                "#",
+		"x >= 3":                           "x >= 3",
+		"# of items":                       "of items",
+		"#1 choice":                        "#1 choice",
+		"C# code":                          "C# code",
+		"->":                               "->",
+		"a -> b":                           "a -> b",
+		"5 _ 6 _ 7":                        "5 _ 6 _ 7",
+		"say _hello_ world":                "say hello world",
+		"my_var_name":                      "my_var_name",
+		"Press # to continue":              "Press # to continue",
+	}
+	for in, want := range cases {
+		if got := (MarkdownFilter{}).Filter(in); got != want {
+			t.Errorf("Filter(%q) = %q, want %q", in, got, want)
+		}
+	}
+}
+
+func TestEmphasisCloserStaysWithItsSentence(t *testing.T) {
+	text := "**Great question!** Let me explain. **Note: _this matters!_** I loved *Oklahoma!*. It was great. _Really?_"
+	for _, size := range []int{1, 3, len(text)} {
+		a := sentenceAggregator{}
+		var got []string
+		for i := 0; i < len(text); i += size {
+			a.add(text[i:min(i+size, len(text))], func(s string) { got = append(got, (MarkdownFilter{}).Filter(s)) })
+		}
+		got = append(got, (MarkdownFilter{}).Filter(a.flush()))
+		if strings.Join(got, "|") != "Great question! Let me explain.|Note: this matters! I loved Oklahoma!.|It was great.|Really?" {
+			t.Fatalf("chunk %d: %q", size, got)
+		}
+	}
+}
+
+func TestSentenceAggregationKeepsInWordMarks(t *testing.T) {
+	for text, want := range map[string][]string{
+		"Ո՞վ է նա։ Ի՜նչ գեղեցիկ է։": {"Ո՞վ է նա։", "Ի՜նչ գեղեցիկ է։"},
+		"ໃຊ້ໄຟລ໌ນີ້":                {"ໃຊ້ໄຟລ໌ນີ້"},
+	} {
+		runes := []rune(text)
+		for _, size := range []int{1, 3, len(runes)} {
+			var a sentenceAggregator
+			var got []string
+			for i := 0; i < len(runes); i += size {
+				a.add(string(runes[i:min(i+size, len(runes))]), func(s string) { got = append(got, strings.TrimSpace(s)) })
+			}
+			if rest := strings.TrimSpace(a.flush()); rest != "" {
+				got = append(got, rest)
+			}
+			if strings.Join(got, "|") != strings.Join(want, "|") {
+				t.Fatalf("%q in chunks of %d = %q", text, size, got)
+			}
+		}
+	}
+}
+
+func TestEnderAtBufferEndWaitsForNextToken(t *testing.T) {
+	p := newFakeTTS()
+	r := newRig(t, NewStreaming("tts", p, Options{}), nil)
+	r.send(frames.NewLLMFullResponseStartFrame())
+	for _, d := range []string{"Sure", ",", " I", " can", " help", "!"} {
+		r.send(frames.NewLLMTextFrame(d))
+	}
+	r.dataBarrier(t)
+	if calls := p.speakCalls(); len(calls) != 0 {
+		t.Fatalf("ender at buffer end spoke before the next token: %+v", calls)
+	}
+	for _, d := range []string{" Is it", " 3", "."} {
+		r.send(frames.NewLLMTextFrame(d))
+	}
+	r.dataBarrier(t)
+	if calls := p.speakCalls(); len(calls) != 1 || calls[0].text != "Sure, I can help!" {
+		t.Fatalf("speaks = %+v", calls)
+	}
+}
+
+func TestChunkedSentencesMatchUnchunked(t *testing.T) {
+	for _, chunks := range [][]string{
+		{"Visit https://example.com/search?", "q=1."},
+		{"What?", "!"},
+		{"Help!", "!"},
+		{"'Hello!", "' she said."},
+		{"你好？", "！"},
+	} {
+		want := SplitSentences(strings.Join(chunks, ""))
+		var a sentenceAggregator
+		var got []string
+		for _, c := range chunks {
+			a.add(c, func(s string) { got = append(got, s) })
+		}
+		if rest := a.flush(); rest != "" {
+			got = append(got, rest)
+		}
+		if strings.Join(got, "|") != strings.Join(want, "|") {
+			t.Fatalf("chunked %q = %q, want %q", chunks, got, want)
+		}
+	}
+}
+
+func TestUserAudioPassesActiveUtterance(t *testing.T) {
+	p := newFakeTTS()
+	p.hold = true
+	r := newRig(t, NewStreaming("tts", p, Options{}), nil)
+	r.send(frames.NewTTSSpeakFrame("Long answer."))
+	p.waitFlush(t)
+	in := frames.NewAudioFrame(make([]byte, 320), 16000, 1)
+	r.send(in)
+	r.down.waitFor(t, "user audio", atLeast[*frames.AudioFrame](1))
+	if n := len(ofType[*frames.TTSStoppedFrame](r.down.snapshot())); n != 0 {
+		t.Fatalf("user audio waited for utterance end (%d stopped)", n)
+	}
+	s := p.getSink(t)
+	s.Audio(p.speakCalls()[0].id, make([]byte, 320))
+	fs := r.down.waitFor(t, "tts audio", atLeast[*frames.TTSAudioFrame](1))
+	if n := len(ofType[*frames.AudioFrame](fs)); n != 1 {
+		t.Fatalf("tts audio matched the user audio path: %d AudioFrames", n)
 	}
 }

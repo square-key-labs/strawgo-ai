@@ -125,10 +125,10 @@ func silence20ms() *frames.AudioFrame {
 | Frame | Cat. | Survives | Fields | Emitted by | Consumed by |
 | --- | --- | --- | --- | --- | --- |
 | `TextFrame` | data | no | `Text string`, `SkipTTS bool` | `processors/aggregators` (`SentenceAggregator`), `extensions/ivr`, `serializers` (protobuf), your code | `services/tts`, `processors/aggregators`, `processors` (`TextTransformProcessor`), `serializers` |
-| `LLMTextFrame` | data | no | `Text string`, `SkipTTS bool` | `services/llmservice`, `services/realtime`, `processors/aggregators` (`UserTurnCompletionProcessor`), `extensions/ivr`, `serializers` (RTVI client) | `services/tts`, `processors/aggregators`, `processors/transcript`, `processors/rtvi`, `pipeline/observers`, `tracing` |
+| `LLMTextFrame` | data | no | `Text string`, `SkipTTS bool` | `services/llmservice`, `services/realtime`, `processors/aggregators` (`UserTurnCompletionProcessor`), `extensions/ivr` | `services/tts`, `processors/aggregators`, `processors/transcript`, `processors/rtvi`, `pipeline/observers`, `tracing` |
 | `AggregatedTextFrame` | data | no | `Text string`, `SkipTTS bool`, `AppendToContext bool`, `TextType TextType`, `ContextID string`, `RawText string`, `WillBeSpoken bool` | Your code | `services/tts` (speaks it as one unit), `processors/aggregators`, `processors/rtvi` |
 | `AggregatedTextProgressFrame` | data | no | `SegmentID int`, `ContextID string`, `Text string`, `TextType TextType`, `AccumulatedText string`, `RemainingText string`, `Delivery []string` | Your code | `processors/rtvi` |
-| `TTSTextFrame` | data | no | `Text string`, `SkipTTS bool`, `AppendToContext bool`, `TextType TextType`, `ContextID string`, `RawText string`, `WillBeSpoken bool`, `SegmentID *int`, `Delivery []string` | `services/tts` (the text that was spoken), `services/realtime`, `serializers` | `processors/aggregators` (assistant context), `processors/transcript`, `processors/rtvi`, `tracing` |
+| `TTSTextFrame` | data | no | `Text string`, `SkipTTS bool`, `AppendToContext bool`, `TextType TextType`, `ContextID string`, `RawText string`, `WillBeSpoken bool`, `SegmentID *int`, `Delivery []string` | `services/tts` (the text that was spoken), `services/realtime` | `processors/aggregators` (assistant context), `processors/transcript`, `processors/rtvi`, `tracing` |
 | `VisionTextFrame` | data | no | `Text string`, `SkipTTS bool` | Your code | `processors` (`TextTransformProcessor`) |
 | `InputTextRawFrame` | system | n/a | `Text string` | Your code | `processors` (`TextTransformProcessor`) |
 
@@ -159,7 +159,7 @@ func textOf(f frames.Frame) (string, bool) {
 | Frame | Cat. | Survives | Fields | Emitted by | Consumed by |
 | --- | --- | --- | --- | --- | --- |
 | `TranscriptionFrame` | data | final only | `Text string`, `IsFinal bool`, `Language string`, `Timestamp time.Time` | `services/stt`, realtime services, `processors/aggregators` (`DTMFAggregator`), `serializers` | `processors/aggregators` (user turn text), `processors/transcript`, `processors/rtvi`, `processors/filters`, `extensions/voicemail`, `tracing`, observers |
-| `InterimTranscriptionFrame` | data | no | `Text string`, `UserID string`, `Timestamp time.Time`, `Language string`, `Result any`, `Speaker *TranscriptionSpeaker`, `Perception []PerceptionSignal` | `services/stt`, `services/openai_realtime`, `serializers` | Turn strategies, `processors/rtvi`, `tracing`, observers |
+| `InterimTranscriptionFrame` | data | no | `Text string`, `UserID string`, `Timestamp time.Time`, `Language string`, `Result any`, `Speaker *TranscriptionSpeaker`, `Perception []PerceptionSignal` | `services/stt`, `services/openai_realtime` | Turn strategies, `processors/rtvi`, `tracing`, observers |
 | `EagerTranscriptionFrame` | data | no | same fields as `InterimTranscriptionFrame` | `services/deepgram` (Flux, only with `EnableEagerEndOfTurn`) | `turns/user_stop` (`EagerUserTurnStopStrategy` starts a speculative reply), `processors` (`TextTransformProcessor`); never added to the turn text |
 | `TranslationFrame` | data | no | `Text string`, `UserID string`, `Timestamp time.Time`, `Language string` | `services/gladia` | `processors` (`TextTransformProcessor`); the user aggregator ignores it |
 | `UserBackchannelFrame` | data | no | `Text string`, `UserID string`, `Timestamp time.Time` | `processors/aggregators` (`LLMUserAggregator`, in place of the transcript, when a start strategy such as `BackchannelUserTurnStartStrategy` classifies an utterance as a backchannel; `UserID` is empty), your code | `processors/aggregators` (`LLMUserAggregator` calls `OnUserBackchannel` and forwards it; dropped while the user is muted), `processors/rtvi` (`user-input` with `input_type` `backchannel`); never added to the LLM context |
@@ -194,7 +194,7 @@ An **LLM** (large language model) produces the bot's replies from the conversati
 | `LLMMessagesTransformFrame` | data | no | `Transform func([]llm.Message) []llm.Message`, `RunLLM *bool` | Your code | `processors/aggregators` (rewrites messages in place) |
 | `LLMSetToolsFrame` | data | no | `Tools llm.Tools` | `flows` | `processors/aggregators`, realtime services |
 | `LLMSetToolChoiceFrame` | data | no | `ToolChoice llm.ToolChoice` | Your code | `processors/aggregators`, `services/openai_realtime` |
-| `LLMFullResponseStartFrame` | control | no | none | `services/llmservice`, `services/realtime`, `serializers` | `processors/aggregators`, `services/tts` (opens a TTS context), `processors/rtvi`, `tracing`, observers |
+| `LLMFullResponseStartFrame` | control | no | none | `services/llmservice`, `services/realtime` | `processors/aggregators`, `services/tts` (opens a TTS context), `processors/rtvi`, `tracing`, observers |
 | `LLMFullResponseEndFrame` | control | no | none | same as start | `processors/aggregators` (commits the assistant turn), `services/tts` (flushes), `processors/transcript`, `processors/rtvi`, `tracing` |
 | `LLMThoughtStartFrame` | control | no | `AppendToContext bool`, `LLM string` | `services/llmservice` | `processors/aggregators` |
 | `LLMThoughtTextFrame` | data | no | `Text string` | `services/llmservice` | `processors/aggregators` |
@@ -207,7 +207,7 @@ An **LLM** (large language model) produces the bot's replies from the conversati
 | `LLMContextAssistantTurnFrame` | data | no | `Text string`, `Timestamp time.Time` | `processors/aggregators` (broadcast when an assistant turn is committed) | None built in |
 | `LLMContextAssistantTimestampFrame` | data | no | `Timestamp time.Time` | `processors/aggregators` | None built in |
 | `LLMMarkerFrame` | data | no | `Marker string`, `AppendToContextImmediately bool` | Your code | `pipeline/observers` |
-| `LLMMarkerResponseFrame` | data | no | `Raw string`, `Marker string`, `Kind string`, `Markers []string` | `serializers` (RTVI client) | `processors/rtvi` |
+| `LLMMarkerResponseFrame` | data | no | `Raw string`, `Marker string`, `Kind string`, `Markers []string` | `turns/waitreassurance` (kind `silent`, broadcast both ways) | `processors/rtvi`, `processors/aggregators` (kind `silent` restarts the idle or waiting timer) |
 | `LLMEnablePromptCachingFrame` | data | no | `Enable bool` | Your code | None built in |
 | `LLMConfigureOutputFrame` | data | no | `SkipTTS bool` | `processors/rtvi` | `processors/rtvi` |
 | `LLMServiceMetadataFrame` | system | n/a | `ServiceName string`, `UserTurnStrategies *turns.UserTurnStrategies`, `IsRealtimeService bool` | `services/llmservice` (false), `services/openai_realtime` and `services/gemini` `LiveService` (true): upstream at start and when a `ServiceSwitcherRequestMetadataFrame` names the service | `pipeline` (`ServiceSwitcher` filters inactive services), `processors/aggregators` (empty-turn recovery off while the active LLM is realtime) |
@@ -230,13 +230,14 @@ func addInstruction(task *pipeline.PipelineTask) error {
 | Frame | Cat. | Survives | Fields | Emitted by | Consumed by |
 | --- | --- | --- | --- | --- | --- |
 | `FunctionCallsStartedFrame` | system | n/a | `FunctionCalls []FunctionCallInfo` | `services/llmservice`, `services/realtime` (broadcast both ways) | `processors/aggregators`, `turns/user_mute`, `processors/rtvi`, `tracing` |
-| `FunctionCallInProgressFrame` | control | yes | `ToolCallID string`, `FunctionName string`, `Arguments map[string]interface{}`, `CancelOnInterruption bool`, `GroupID string`, `Signature string` | `services/llmservice`, `services/realtime`, `serializers` | `processors/aggregators` (adds the call to context), `flows`, `processors` (`UserIdleController`), `processors/rtvi`, observers |
-| `FunctionCallResultFrame` | control | yes | `ToolCallID string`, `FunctionName string`, `Result interface{}`, `RunLLM *bool`, `Arguments map[string]interface{}`, `Properties *FunctionCallResultProperties`, `Error string`, `Delivery llm.ResultDelivery` (when the assistant aggregator runs the LLM: default, interrupt, when idle, silent) | `services/llmservice`, `services/realtime`, `processors/rtvi`, `serializers` | `processors/aggregators` (writes the result, re-runs the LLM), `flows`, `turns/user_mute`, realtime services, observers |
-| `FunctionCallCancelFrame` | system | n/a | `ToolCallID string`, `FunctionName string`, `RunLLM bool`, `Result string` (tool result to record; empty means `llm.ToolResultInterrupted`) | `services/llmservice` (call cancelled by interruption, `CancelFrame` or the model's cancel tool), `services/realtime`, `serializers` | `processors/aggregators` (records `Result`, or `llm.ToolResultInterrupted` when empty), `flows`, `turns/user_mute`, `processors/rtvi` |
+| `FunctionCallInProgressFrame` | control | yes | `ToolCallID string`, `FunctionName string`, `Arguments map[string]interface{}`, `CancelOnInterruption bool`, `GroupID string`, `Signature string` | `services/llmservice`, `services/realtime` | `processors/aggregators` (adds the call to context), `flows`, `processors` (`UserIdleController`), `processors/rtvi`, observers |
+| `FunctionCallResultFrame` | control | yes | `ToolCallID string`, `FunctionName string`, `Result interface{}`, `RunLLM *bool`, `Arguments map[string]interface{}`, `Properties *FunctionCallResultProperties`, `Error string`, `Delivery llm.ResultDelivery` (when the assistant aggregator runs the LLM: default, interrupt, when idle, silent) | `services/llmservice`, `services/realtime`, `processors/rtvi` | `processors/aggregators` (writes the result, re-runs the LLM), `flows`, `turns/user_mute`, realtime services, observers |
+| `FunctionCallCancelFrame` | system | n/a | `ToolCallID string`, `FunctionName string`, `RunLLM bool`, `Result string` (tool result to record; empty means `llm.ToolResultInterrupted`) | `services/llmservice` (call cancelled by interruption, `CancelFrame` or the model's cancel tool), `services/realtime` | `processors/aggregators` (records `Result`, or `llm.ToolResultInterrupted` when empty), `flows`, `turns/user_mute`, `processors/rtvi` |
 | `ExternalFunctionCallsStartedFrame` | system | n/a | `FunctionCalls []ExternalFunctionCall` | Your code | `processors/rtvi` |
 | `ExternalFunctionCallInProgressFrame` | system | n/a | `FunctionName string`, `ToolCallID string`, `Arguments map[string]any` | Your code | `processors/rtvi` |
 | `ExternalFunctionCallResultFrame` | system | n/a | `FunctionName string`, `ToolCallID string`, `Arguments map[string]any`, `Result any`, `IsFinal bool` | Your code | `processors/rtvi` |
 | `ExternalFunctionCallCancelFrame` | system | n/a | `FunctionName string`, `ToolCallID string` | Your code | `processors/rtvi` |
+| `FlowNodeEnteredFrame` | system | n/a | `Node string`, `PreviousNode string`, `Function string`, `NodeMetadata map[string]any`, `FunctionMetadata map[string]any`, `Parent string` | `flows` (each node entered) | `processors/rtvi` (`flow-node-entered`) |
 
 Helper types:
 
@@ -303,11 +304,14 @@ func announce(task *pipeline.PipelineTask) error {
 | `ProposedUserStoppedSpeakingFrame` | control | no | none | same as above | same as above |
 | `UserMuteStartedFrame` | system | n/a | none | `processors/aggregators` (a mute strategy turned on) | `processors/rtvi` |
 | `UserMuteStoppedFrame` | system | n/a | none | `processors/aggregators` | `processors/audiobuffer`, `processors/rtvi` |
-| `BotStartedSpeakingFrame` | system | n/a | none | `transports`, `transports/webrtc` (first audio chunk sent), `serializers` | Turn strategies, `processors/aggregators`, `processors` (`UserIdleController`), `pipeline` (activity), `processors/audiobuffer`, `processors/rtvi`, observers |
-| `BotStoppedSpeakingFrame` | system | n/a | none | `transports`, `transports/webrtc` (audio drained or playback acknowledged), `serializers` | Same as started, plus `flows` and `processors/transcript` |
+| `BotStartedSpeakingFrame` | system | n/a | none | `transports`, `transports/webrtc` (first audio chunk sent) | Turn strategies, `processors/aggregators`, `processors` (`UserIdleController`), `pipeline` (activity), `processors/audiobuffer`, `processors/rtvi`, observers |
+| `BotStoppedSpeakingFrame` | system | n/a | none | `transports`, `transports/webrtc` (audio drained or playback acknowledged) | Same as started, plus `flows` and `processors/transcript` |
 | `BotSpeakingFrame` | system | n/a | none | `transports`, `transports/webrtc` (every 200 ms while audio plays) | None built in |
 | `UserIdleTimeoutFrame` | control | no | none | `processors` (`UserIdleController`), `processors/aggregators` (user aggregator with `UserIdleTimeout`) | None built in; catch it with `OnFrameReachedDownstream` |
 | `UserIdleTimeoutUpdateFrame` | control | no | `Timeout time.Duration` | Your code | `processors` (`UserIdleController`), `processors/aggregators` |
+| `UserWaitingFrame` | system | n/a | `QuietFor time.Duration` | `processors/aggregators` (user aggregator with a waiting timeout, broadcast both ways) | `turns/waitreassurance` |
+| `UserWaitingTimeoutUpdateFrame` | system | n/a | `Timeout time.Duration` | `turns/waitreassurance`, your code | `processors/aggregators` |
+| `BackgroundWorkStartedFrame`, `BackgroundWorkFinishedFrame` | system | n/a | `WorkID string` | `services/llmservice` (around a call not cancelled on interruption, keyed by tool call ID; broadcast both ways), your code | `processors/aggregators` (idle and waiting timers) |
 | `UserTurnResponseCancelFrame` | system | n/a | `Context *llm.Context` (the speculative context it withdraws; nil withdraws whatever is held, or the next speculative request) | `services/deepgram` (Flux `TurnResumed` after an eager end of turn), `processors/aggregators` (user aggregator withdraws a speculation), `services/llmservice` (a speculative reply wants a tool call or failed) | `services/llmservice` (discards the held speculative reply and stops generating), `turns/user_stop` (`EagerUserTurnStopStrategy` forgets the speculation), `processors/aggregators` |
 | `UserTurnSpeculationConfirmedFrame` | system | n/a | `Context *llm.Context` (the speculative context), `Text string` (the committed user text) | `processors/aggregators` (user aggregator, broadcast when the committed turn matches the eager one) | `services/llmservice` (releases the held reply), `processors/rtvi` (reports the user text) |
 | `UserTurnInferenceCompletedFrame` | system | n/a | none | Your code | None built in |
@@ -371,7 +375,7 @@ func switchVoice(task *pipeline.PipelineTask, voiceID string) error {
 
 | Frame | Cat. | Survives | Fields | Emitted by | Consumed by |
 | --- | --- | --- | --- | --- | --- |
-| `InputTransportMessageFrame` | system | n/a | `Message any` | `transports`, `transports/webrtc` (data channel), `serializers` (protobuf) | `processors/rtvi`, `transports` |
+| `InputTransportMessageFrame` | system | n/a | `Message any` | `transports`, `transports/webrtc` (data channel), `serializers` (protobuf; RTVI client, one per message from the remote bot) | `processors/rtvi`, `transports` |
 | `OutputTransportMessageFrame` | data | no | `Message any` | Your code | `transports`, `transports/webrtc`, `serializers` (sent in order with audio) |
 | `OutputTransportMessageUrgentFrame` | system | n/a | `Message any` | `processors/rtvi`, `serializers` (Genesys protocol replies) | `transports`, `transports/webrtc`, `serializers` (sent at once) |
 | `ClientConnectedFrame` | system | n/a | none | `transports`, `transports/webrtc` | `pipeline/observers` |

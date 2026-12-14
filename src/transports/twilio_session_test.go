@@ -772,6 +772,38 @@ func TestPerSessionFactoriesInvokedOncePerSession(t *testing.T) {
 	}
 }
 
+type failingFilter struct {
+	countingFilter
+}
+
+func (f *failingFilter) Start(int) error {
+	f.starts.Add(1)
+	return errors.New("license rejected")
+}
+
+func TestInputFilterStartFailureReportsOnceAndPassesAudioThrough(t *testing.T) {
+	flt := &failingFilter{}
+	ts := startTwilioServer(t, TransportParams{InputFilter: flt}, serializers.TwilioConfig{})
+	c := dialTwilio(t, ts.url, "MZ-ff", "CA-ff")
+	fx := ts.next(t)
+	errs := &frameLog{}
+	fx.task.OnFrameReachedUpstream(errs.add, &frames.ErrorFrame{})
+	for i := 0; i < 3; i++ {
+		c.sendMedia(t, "MZ-ff", ulawOf(t, constPCM(20, 8000, 500)))
+	}
+	waitUntil(t, 2*time.Second, "audio passed through", func() bool {
+		return len(logged[*frames.AudioFrame](&fx.tap.down)) == 3
+	})
+	waitUntil(t, 2*time.Second, "filter error reported", func() bool { return len(errs.all()) > 0 })
+	got := logged[*frames.ErrorFrame](errs)
+	if len(got) != 1 || got[0].Fatal || !strings.Contains(got[0].Error.Error(), "license rejected") {
+		t.Fatalf("error frames = %v, want one non-fatal filter error", got)
+	}
+	if flt.starts.Load() != 1 || flt.calls.Load() != 0 {
+		t.Fatalf("filter starts=%d calls=%d, want 1 and 0", flt.starts.Load(), flt.calls.Load())
+	}
+}
+
 func TestMixerKeepsSendingDuringSilence(t *testing.T) {
 	m := newOffsetMixer(4000)
 	ts := startTwilioServer(t, TransportParams{NewOutputMixer: func() mixer.Mixer { return m }}, serializers.TwilioConfig{})

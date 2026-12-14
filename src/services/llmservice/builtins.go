@@ -3,45 +3,87 @@ package llmservice
 import (
 	"slices"
 	"strings"
+	"sync"
 
 	"github.com/square-key-labs/strawgo-ai/src/llm"
+	"github.com/square-key-labs/strawgo-ai/src/logger"
 )
 
 type builtins struct {
+	mu           sync.RWMutex
 	tools        []llm.FunctionSchema
 	instructions []string
 	observers    []func(llm.Snapshot)
+}
+
+func (b *builtins) Order() int { return 0 }
+
+func (b *builtins) SystemInstruction() string {
+	b.mu.RLock()
+	defer b.mu.RUnlock()
+	return joinInstructions(b.instructions...)
+}
+
+func (b *builtins) BuiltinTools(map[string]llm.FunctionOptions) []BuiltinTool {
+	b.mu.RLock()
+	defer b.mu.RUnlock()
+	out := make([]BuiltinTool, len(b.tools))
+	for i, schema := range b.tools {
+		out[i] = BuiltinTool{Schema: schema}
+	}
+	return out
+}
+
+func (b *builtins) ObserveRequest(snapshot llm.Snapshot) {
+	b.mu.RLock()
+	observers := b.observers
+	b.mu.RUnlock()
+	for _, observe := range observers {
+		observe(snapshot)
+	}
+}
+
+func (s *Service) builtinsExtension() *builtins {
+	s.builtinsOnce.Do(func() {
+		s.builtins = &builtins{}
+		s.attach(s.builtins)
+	})
+	return s.builtins
 }
 
 func (s *Service) AddRequestObserver(fn func(llm.Snapshot)) {
 	if fn == nil {
 		return
 	}
-	s.mu.Lock()
-	s.builtins.observers = append(slices.Clone(s.builtins.observers), fn)
-	s.mu.Unlock()
+	b := s.builtinsExtension()
+	b.mu.Lock()
+	b.observers = append(slices.Clone(b.observers), fn)
+	b.mu.Unlock()
 }
 
 func (s *Service) AddBuiltinTool(schema llm.FunctionSchema) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	s.builtins.tools = slices.DeleteFunc(slices.Clone(s.builtins.tools), func(f llm.FunctionSchema) bool { return f.Name == schema.Name })
-	s.builtins.tools = append(s.builtins.tools, schema)
+	b := s.builtinsExtension()
+	b.mu.Lock()
+	b.tools = slices.DeleteFunc(slices.Clone(b.tools), func(f llm.FunctionSchema) bool { return f.Name == schema.Name })
+	b.tools = append(b.tools, schema)
+	b.mu.Unlock()
 }
 
 func (s *Service) BuiltinTools() []llm.FunctionSchema {
-	s.mu.RLock()
-	defer s.mu.RUnlock()
-	return slices.Clone(s.builtins.tools)
+	b := s.builtinsExtension()
+	b.mu.RLock()
+	defer b.mu.RUnlock()
+	return slices.Clone(b.tools)
 }
 
 func (s *Service) AppendSystemInstruction(text string) {
 	if strings.TrimSpace(text) == "" {
 		return
 	}
-	s.mu.Lock()
-	s.builtins.instructions = append(slices.Clone(s.builtins.instructions), text)
-	s.mu.Unlock()
+	b := s.builtinsExtension()
+	b.mu.Lock()
+	b.instructions = append(slices.Clone(b.instructions), text)
+	b.mu.Unlock()
 }
 
 func (s *Service) LookupFunction(name string) (llm.FunctionHandler, llm.FunctionOptions, bool) {
@@ -50,27 +92,27 @@ func (s *Service) LookupFunction(name string) (llm.FunctionHandler, llm.Function
 }
 
 func (s *Service) withBuiltins(snapshot llm.Snapshot, settings llm.Settings) (llm.Snapshot, llm.Settings) {
-	s.mu.RLock()
-	b := s.builtins
-	s.mu.RUnlock()
-	if len(b.instructions) > 0 {
-		settings.SystemInstruction = joinInstructions(append([]string{settings.SystemInstruction}, b.instructions...)...)
+	tools := s.syncTools()
+	if instructions := s.instructions(); len(instructions) > 0 {
+		settings.SystemInstruction = joinInstructions(append([]string{settings.SystemInstruction}, instructions...)...)
 	}
-	if len(b.tools) > 0 {
-		snapshot.Tools.Functions = withTools(snapshot.Tools.Functions, b.tools)
+	if len(tools) > 0 {
+		snapshot.Tools.Functions = s.withTools(snapshot.Tools.Functions, tools)
 	}
-	for _, observe := range b.observers {
-		observe(snapshot)
-	}
+	s.observe(snapshot)
 	return snapshot, settings
 }
 
-func withTools(current, builtin []llm.FunctionSchema) []llm.FunctionSchema {
+func (s *Service) withTools(current []llm.FunctionSchema, builtin []BuiltinTool) []llm.FunctionSchema {
 	functions := slices.Clone(current)
 	for _, tool := range builtin {
-		if !slices.ContainsFunc(functions, func(f llm.FunctionSchema) bool { return f.Name == tool.Name }) {
-			functions = append(functions, tool)
+		if slices.ContainsFunc(current, func(f llm.FunctionSchema) bool { return f.Name == tool.Schema.Name }) {
+			if tool.Handler != nil {
+				logger.Warn("[%s] %s is already a tool of its own; the model cannot use the built-in one", s.Name(), tool.Schema.Name)
+			}
+			continue
 		}
+		functions = append(functions, tool.Schema)
 	}
 	return functions
 }

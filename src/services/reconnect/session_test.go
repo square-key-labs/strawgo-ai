@@ -20,6 +20,10 @@ import (
 
 const guard = 3 * time.Second
 
+func init() {
+	handshakeWait = 2 * time.Millisecond
+}
+
 type wsServer struct {
 	*httptest.Server
 	conns atomic.Int32
@@ -288,35 +292,97 @@ func TestAcceptThenCloseLoopEndsFatal(t *testing.T) {
 	}
 }
 
-func TestDialFailureEndsFatalAfterMaxAttempts(t *testing.T) {
+func TestDialFailureGivesUpAfterFourAttempts(t *testing.T) {
 	var attempts atomic.Int32
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		attempts.Add(1)
-		http.Error(w, "nope", http.StatusUnauthorized)
+		http.Error(w, "busy", http.StatusTooManyRequests)
 	}))
 	defer srv.Close()
-	fatal := make(chan error, 1)
+	var mu sync.Mutex
+	var last error
+	var fatals int
 	s := New(Config{
 		Endpoint: func() (string, http.Header) { return "ws" + strings.TrimPrefix(srv.URL, "http"), nil },
-		Backoff:  fastBackoff(3),
+		Backoff:  fastBackoff(10),
 		OnError: func(err error, f bool) {
+			mu.Lock()
+			defer mu.Unlock()
+			last = err
 			if f {
-				fatal <- err
+				fatals++
 			}
 		},
 	})
 	s.Start(context.Background())
 	waitClosed(t, s.Done(), "session to give up")
-	select {
-	case err := <-fatal:
-		if !strings.Contains(err.Error(), "401") {
-			t.Fatalf("fatal error lacks status: %v", err)
-		}
-	default:
-		t.Fatal("no fatal error reported")
+	if attempts.Load() != 4 {
+		t.Fatalf("attempts = %d, want 4", attempts.Load())
 	}
-	if attempts.Load() != 3 {
-		t.Fatalf("attempts = %d, want 3", attempts.Load())
+	mu.Lock()
+	defer mu.Unlock()
+	if fatals != 0 {
+		t.Fatalf("fatal errors = %d, want 0", fatals)
+	}
+	var gaveUp *GaveUpError
+	if !errors.As(last, &gaveUp) || !strings.Contains(last.Error(), "429") {
+		t.Fatalf("last error = %v, want a give-up error carrying the status", last)
+	}
+	if c := frames.ClassifyError(last); !c.IsPermanent() {
+		t.Fatalf("give-up category = %q, want a permanent one", c)
+	}
+}
+
+func TestHandshakeDelay(t *testing.T) {
+	refused := func(retryAfter time.Duration) error {
+		return fmt.Errorf("wrapped: %w", &HandshakeError{StatusCode: 429, RetryAfter: retryAfter, Err: errors.New("bad handshake")})
+	}
+	for _, tc := range []struct {
+		failures int
+		err      error
+		want     time.Duration
+	}{
+		{1, errors.New("dial"), 0},
+		{2, errors.New("dial"), handshakeWait},
+		{3, errors.New("dial"), handshakeWait},
+		{1, refused(5 * time.Second), 5 * time.Second},
+		{2, refused(time.Minute), maxRetryAfter},
+		{2, refused(0), handshakeWait},
+	} {
+		if got := handshakeDelay(tc.failures, tc.err); got != tc.want {
+			t.Errorf("failures %d, err %v: delay = %v, want %v", tc.failures, tc.err, got, tc.want)
+		}
+	}
+}
+
+func TestDialSucceedsOnSecondAttemptWithoutWaiting(t *testing.T) {
+	saved := handshakeWait
+	handshakeWait = time.Minute
+	defer func() { handshakeWait = saved }()
+	var attempts atomic.Int32
+	up := websocket.Upgrader{}
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if attempts.Add(1) == 1 {
+			http.Error(w, "busy", http.StatusServiceUnavailable)
+			return
+		}
+		c, err := up.Upgrade(w, r, nil)
+		if err != nil {
+			return
+		}
+		defer c.Close()
+		_, _, _ = c.ReadMessage()
+	}))
+	defer srv.Close()
+	s := New(Config{Endpoint: func() (string, http.Header) { return "ws" + strings.TrimPrefix(srv.URL, "http"), nil }})
+	s.Start(context.Background())
+	defer s.Close(false)
+	deadline := time.Now().Add(guard)
+	for !s.Connected() {
+		if time.Now().After(deadline) {
+			t.Fatalf("not connected after %d attempts", attempts.Load())
+		}
+		time.Sleep(5 * time.Millisecond)
 	}
 }
 
@@ -360,13 +426,13 @@ func TestHandshakeRejectionIsClassified(t *testing.T) {
 
 func TestCloseDuringBackoffReturnsPromptly(t *testing.T) {
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Retry-After", "120")
 		http.Error(w, "down", http.StatusServiceUnavailable)
 	}))
 	defer srv.Close()
 	failed := make(chan struct{}, 1)
 	s := New(Config{
 		Endpoint: func() (string, http.Header) { return "ws" + strings.TrimPrefix(srv.URL, "http"), nil },
-		Backoff:  Backoff{Initial: time.Minute, Max: time.Minute, MaxAttempts: 10},
 		OnError: func(error, bool) {
 			select {
 			case failed <- struct{}{}:
@@ -557,5 +623,32 @@ func TestNoGoroutineGrowthAfterClose(t *testing.T) {
 			t.Fatalf("goroutines grew from %d to %d\n%s", base, n, buf[:runtime.Stack(buf, true)])
 		}
 		time.Sleep(5 * time.Millisecond)
+	}
+}
+
+func TestPermanentHandshakeRejectionGivesUpAtOnce(t *testing.T) {
+	var attempts atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		attempts.Add(1)
+		http.Error(w, "invalid api key", http.StatusUnauthorized)
+	}))
+	defer srv.Close()
+	var mu sync.Mutex
+	var errs []error
+	s := New(Config{
+		Endpoint: func() (string, http.Header) { return "ws" + strings.TrimPrefix(srv.URL, "http"), nil },
+		OnError: func(err error, _ bool) {
+			mu.Lock()
+			errs = append(errs, err)
+			mu.Unlock()
+		},
+	})
+	s.Start(context.Background())
+	waitClosed(t, s.Done(), "session to give up")
+	mu.Lock()
+	defer mu.Unlock()
+	var gaveUp *GaveUpError
+	if attempts.Load() != 1 || len(errs) != 1 || !errors.As(errs[0], &gaveUp) || frames.ClassifyError(errs[0]) != frames.ErrorCategoryAuthentication {
+		t.Fatalf("attempts = %d, errors = %v; want one attempt and one authentication give-up", attempts.Load(), errs)
 	}
 }

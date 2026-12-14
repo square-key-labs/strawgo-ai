@@ -129,7 +129,7 @@ func TestRealtimeSTTTranscriptRoundTrip(t *testing.T) {
 	}
 	q := req.URL.Query()
 	for key, want := range map[string]string{
-		"model":         "saaras:v3-realtime",
+		"model":         "saaras:v4",
 		"language_code": "hi-IN",
 		"encoding":      "linear16",
 		"sample_rate":   "16000",
@@ -211,5 +211,107 @@ func TestRealtimeSTTRejectedSettingsAreFatalAndNotRetried(t *testing.T) {
 	last := rec.transcripts[1]
 	if !last.Final || last.Finalized || last.Text != "half said" {
 		t.Errorf("promoted transcript = %+v", last)
+	}
+}
+
+func TestRealtimeSTTFatalErrorEventStopsRetryingWhenRefusedForGood(t *testing.T) {
+	cases := []struct {
+		name  string
+		event string
+		stops bool
+	}{
+		{"invalid key by status", `{"event":"error","is_fatal":true,"status_code":401,"code":"x","message":"bad key"}`, true},
+		{"model not enabled by code", `{"event":"error","is_fatal":true,"code":"beta_access_required","message":"beta"}`, true},
+		{"rejected setting", `{"event":"error","is_fatal":true,"code":"invalid_request","message":"bad"}`, true},
+		{"rejected setting by status", `{"event":"error","is_fatal":true,"status_code":400,"message":"bad"}`, true},
+		{"rate limit retried", `{"event":"error","is_fatal":true,"code":"rate_limit_exceeded","message":"slow"}`, false},
+		{"quota retried", `{"event":"error","is_fatal":true,"status_code":402,"message":"credits"}`, false},
+		{"non-fatal invalid config", `{"event":"error","is_fatal":false,"code":"invalid_request","message":"bad update"}`, false},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			var mu sync.Mutex
+			connects := 0
+			url := realtimeServer(t, func(c *websocket.Conn, _ *http.Request) {
+				mu.Lock()
+				connects++
+				mu.Unlock()
+				_ = c.WriteMessage(websocket.TextMessage, []byte(tc.event))
+				_ = c.WriteControl(websocket.CloseMessage, websocket.FormatCloseMessage(1003, ""), time.Now().Add(time.Second))
+				time.Sleep(50 * time.Millisecond)
+			})
+			svc, err := sarvam.NewRealtimeSTTService(sarvam.RealtimeSTTConfig{APIKey: "k", BaseURL: url})
+			if err != nil {
+				t.Fatal(err)
+			}
+			rec := &recorder{}
+			ctx, cancel := context.WithCancel(context.Background())
+			defer cancel()
+			_ = svc.Connect(ctx, rec)
+			defer svc.Disconnect(false)
+			eventually(t, "an error", func() bool {
+				rec.mu.Lock()
+				defer rec.mu.Unlock()
+				return len(rec.errs) > 0
+			})
+			time.Sleep(700 * time.Millisecond)
+			mu.Lock()
+			n := connects
+			mu.Unlock()
+			rec.mu.Lock()
+			fatal := rec.fatal[0]
+			rec.mu.Unlock()
+			if tc.stops && (n != 1 || !fatal) {
+				t.Fatalf("connects = %d fatal = %v, want one attempt and a fatal error", n, fatal)
+			}
+			if !tc.stops && (n < 2 || fatal) {
+				t.Fatalf("connects = %d fatal = %v, want a retry", n, fatal)
+			}
+		})
+	}
+}
+
+func TestRealtimeSTTKeytermsUpdateAtRuntime(t *testing.T) {
+	requests := make(chan *http.Request, 2)
+	updates := make(chan string, 4)
+	url := realtimeServer(t, func(c *websocket.Conn, r *http.Request) {
+		requests <- r
+		for {
+			_, msg, err := c.ReadMessage()
+			if err != nil {
+				return
+			}
+			if strings.Contains(string(msg), "config.update") {
+				updates <- string(msg)
+			}
+		}
+	})
+	svc, err := sarvam.NewRealtimeSTTService(sarvam.RealtimeSTTConfig{APIKey: "k", BaseURL: url, Keyterms: []string{"Strawgo"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	rec := &recorder{}
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	_ = svc.Connect(ctx, rec)
+	defer svc.Disconnect(false)
+	if got := (<-requests).URL.Query().Get("keyterms"); got != `["Strawgo"]` {
+		t.Fatalf("connect keyterms = %q", got)
+	}
+	eventually(t, "connected", func() bool {
+		return svc.UpdateSettings(frames.STTSettings{Extra: map[string]any{sarvam.RealtimeExtraKeyterms: []string{"Pipecat", "Sarvam"}}}) == nil
+	})
+	select {
+	case msg := <-updates:
+		if !strings.Contains(msg, `"keyterms":["Pipecat","Sarvam"]`) {
+			t.Fatalf("config.update = %s", msg)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("no config.update")
+	}
+	select {
+	case <-requests:
+		t.Fatal("keyterms update reconnected")
+	case <-time.After(100 * time.Millisecond):
 	}
 }

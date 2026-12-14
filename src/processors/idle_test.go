@@ -239,3 +239,81 @@ func TestUserIdleController_FunctionCallCancels(t *testing.T) {
 		t.Fatal("UserIdleTimeoutFrame should NOT have been pushed when function call is in progress")
 	}
 }
+
+func queueIdle(t *testing.T, c *UserIdleController, fs ...frames.Frame) {
+	t.Helper()
+	for _, f := range fs {
+		if err := c.QueueFrame(f, frames.Downstream); err != nil {
+			t.Fatalf("queue %s: %v", f.Name(), err)
+		}
+	}
+}
+
+func TestUserIdleController_SilentWhileFunctionCallRuns(t *testing.T) {
+	idleTimeout := 30 * time.Millisecond
+	controller, capture, _ := startIdleController(t, idleTimeout)
+
+	queueIdle(t, controller,
+		frames.NewFunctionCallsStartedFrame([]frames.FunctionCallInfo{{ToolCallID: "call-1", FunctionName: "lookup"}}),
+		frames.NewFunctionCallResultFrame("other", "lookup", "ok", nil),
+		frames.NewBotStoppedSpeakingFrame(),
+	)
+	time.Sleep(idleTimeout * 3)
+	if capture.hasFrameOfType("UserIdleTimeoutFrame") {
+		t.Fatal("UserIdleTimeoutFrame pushed while a function call was running")
+	}
+
+	queueIdle(t, controller, frames.NewFunctionCallResultFrame("call-1", "lookup", "ok", nil))
+	for deadline := time.Now().Add(2 * time.Second); len(capturedOfType(capture, "FunctionCallResultFrame")) < 2; time.Sleep(time.Millisecond) {
+		if time.Now().After(deadline) {
+			t.Fatal("timed out waiting for the result to pass through")
+		}
+	}
+	queueIdle(t, controller, frames.NewBotStoppedSpeakingFrame())
+	capture.waitForFrame(t, "UserIdleTimeoutFrame", 2*time.Second)
+}
+
+func TestUserIdleController_SilentWhileBackgroundWorkRuns(t *testing.T) {
+	idleTimeout := 30 * time.Millisecond
+	controller, capture, _ := startIdleController(t, idleTimeout)
+
+	queueIdle(t, controller,
+		frames.NewBackgroundWorkStartedFrame("work-1"),
+		frames.NewBackgroundWorkFinishedFrame("other"),
+		frames.NewBotStoppedSpeakingFrame(),
+	)
+	time.Sleep(idleTimeout * 3)
+	if capture.hasFrameOfType("UserIdleTimeoutFrame") {
+		t.Fatal("UserIdleTimeoutFrame pushed while background work was running")
+	}
+
+	queueIdle(t, controller, frames.NewBackgroundWorkFinishedFrame("work-1"))
+	capture.waitForFrame(t, "UserIdleTimeoutFrame", 2*time.Second)
+}
+
+func capturedOfType(p *frameCaptureProcessor, name string) []frames.Frame {
+	var out []frames.Frame
+	for _, f := range p.capturedFrames() {
+		if f.Name() == name {
+			out = append(out, f)
+		}
+	}
+	return out
+}
+
+func TestUserIdleController_FiresWhenUnannouncedCallOutlastsBotSpeech(t *testing.T) {
+	idleTimeout := 40 * time.Millisecond
+	controller, capture, _ := startIdleController(t, idleTimeout)
+	runLLM := false
+
+	for _, f := range []frames.Frame{
+		frames.NewBotStartedSpeakingFrame(),
+		frames.NewFunctionCallInProgressFrame("c1", "mute_mic", nil, true),
+		frames.NewBotStoppedSpeakingFrame(),
+		frames.NewFunctionCallResultFrame("c1", "mute_mic", "ok", &runLLM),
+	} {
+		queueIdle(t, controller, f)
+		time.Sleep(10 * time.Millisecond)
+	}
+	capture.waitForFrame(t, "UserIdleTimeoutFrame", 2*time.Second)
+}

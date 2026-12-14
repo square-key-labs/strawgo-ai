@@ -12,6 +12,8 @@ import (
 	"net/http"
 	"strconv"
 	"time"
+
+	"github.com/square-key-labs/strawgo-ai/src/services/httpclient"
 )
 
 const (
@@ -50,7 +52,7 @@ func NewHTTPSmartTurn(config HTTPSmartTurnConfig) *HTTPSmartTurn {
 	}
 	h := &HTTPSmartTurn{config: config, httpClient: config.HTTPClient}
 	if h.httpClient == nil {
-		h.httpClient = &http.Client{}
+		h.httpClient = httpclient.Default()
 	}
 	h.smartTurn = newSmartTurn("HTTPSmartTurn", config.Params, config.Breaker, h.predictHTTP)
 	h.requestTimeout = time.Duration(config.TimeoutSecs) * time.Second

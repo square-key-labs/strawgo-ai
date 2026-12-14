@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/square-key-labs/strawgo-ai/src/frames"
@@ -64,7 +65,12 @@ type Service struct {
 	functions    map[string]registration
 	catchAll     *registration
 	ttfbReported bool
-	builtins     builtins
+	extensions   atomic.Pointer[[]Extension]
+	extTools     map[string]registration
+	builtins     *builtins
+	builtinsOnce sync.Once
+	inference    atomic.Pointer[generation]
+	ownErrors    sync.Map
 
 	outMu sync.Mutex
 	gate  speculationGate
@@ -90,6 +96,7 @@ func New(provider llm.Provider, opts ...Option) *Service {
 		s.name = provider.Name()
 	}
 	s.BaseProcessor = processors.NewBaseProcessor(s.name, s, processors.WithConcurrentSystemFrames())
+	s.attach(&asyncTools{s: s})
 	return s
 }
 
@@ -145,6 +152,9 @@ func (s *Service) lookup(name string) (registration, bool) {
 	if reg, ok := s.functions[name]; ok {
 		return reg, true
 	}
+	if reg, ok := s.extTools[name]; ok {
+		return reg, true
+	}
 	if s.catchAll != nil {
 		return *s.catchAll, true
 	}
@@ -162,17 +172,18 @@ func (s *Service) RunInference(ctx context.Context, snapshot llm.Snapshot, delta
 }
 
 func (s *Service) HandleFrame(ctx context.Context, frame frames.Frame, direction frames.FrameDirection) error {
+	s.watch(frame, direction)
 	switch f := frame.(type) {
 	case *frames.LLMContextFrame:
 		if direction != frames.Downstream || f.Context == nil {
 			return s.PushFrame(frame, direction)
 		}
-		ctx, done, run := s.beginGeneration(ctx, f)
+		ctx, gen, done := s.beginGeneration(ctx, f)
 		defer done()
-		if !run {
+		if gen == nil {
 			return nil
 		}
-		return s.generate(ctx, f.Context)
+		return s.generate(ctx, gen, f.Context)
 	case *frames.LLMUpdateSettingsFrame:
 		if f.Service != nil && f.Service.Name() != s.Name() {
 			return s.PushFrame(frame, direction)
@@ -202,6 +213,7 @@ func (s *Service) HandleFrame(ctx context.Context, frame frames.Frame, direction
 }
 
 func (s *Service) Stop() error {
+	defer s.releaseExtensions()
 	s.cancelCalls(false)
 	err := s.BaseProcessor.Stop()
 	done := make(chan struct{})
@@ -226,8 +238,8 @@ func (s *Service) emit(ctx context.Context, frame frames.Frame) {
 	s.emitGenerated(frame)
 }
 
-func (s *Service) generate(ctx context.Context, c *llm.Context) error {
-	snapshot, settings := s.withBuiltins(s.withCancelTools(c.Snapshot()), s.Settings())
+func (s *Service) generate(ctx context.Context, gen *generation, c *llm.Context) error {
+	snapshot, settings := s.withBuiltins(c.Snapshot(), s.Settings())
 	cfg := s.StartConfig()
 	base := frames.MetricsBase{Processor: s.Name(), Model: settings.Model}
 
@@ -331,6 +343,9 @@ func (s *Service) generate(ctx context.Context, c *llm.Context) error {
 		err = &llm.RefusalError{Refusal: *refusal}
 	}
 
+	if gen.cut.Load() {
+		ctx = context.WithoutCancel(ctx)
+	}
 	endThought()
 	s.emit(ctx, frames.NewLLMFullResponseEndFrame())
 
@@ -359,7 +374,7 @@ func (s *Service) generate(ctx context.Context, c *llm.Context) error {
 		return nil
 	}
 	if err != nil {
-		if errors.Is(err, context.Canceled) {
+		if errors.Is(err, context.Canceled) || gen.cut.Load() {
 			return nil
 		}
 		s.withdrawSpeculation("generation failed")
@@ -371,8 +386,13 @@ func (s *Service) generate(ctx context.Context, c *llm.Context) error {
 	if done.StopReason == llm.StopReasonLength {
 		logger.Warn("[%s] response truncated by the output token limit (response %s, request %s)", s.Name(), info.ResponseID, info.RequestID)
 	}
+	if gen.cut.Load() {
+		return nil
+	}
 	if len(calls) > 0 && !s.withdrawSpeculation("it wants a tool call") {
-		s.dispatchCalls(c, calls)
+		if calls = filterCalls(calls, s.exts()); len(calls) > 0 {
+			s.dispatchCalls(c, calls)
+		}
 	}
 	return nil
 }
@@ -411,7 +431,7 @@ func (s *Service) dispatchCalls(c *llm.Context, calls []llm.ToolCall) {
 	batch := make([]prepared, len(calls))
 	for i, call := range calls {
 		p := prepared{call: call}
-		p.reg, p.ok = s.resolve(call.Name)
+		p.reg, p.ok = s.lookup(call.Name)
 		if len(call.Arguments) > 0 {
 			p.err = json.Unmarshal(call.Arguments, &p.args)
 		}
@@ -451,6 +471,9 @@ func (s *Service) dispatchCalls(c *llm.Context, calls []llm.ToolCall) {
 			f.Signature = call.Signature
 			return f
 		})
+		if p.ok && !cancelOnInterruption {
+			s.broadcast(func() frames.Frame { return frames.NewBackgroundWorkStartedFrame(call.ID) })
+		}
 	}
 
 	run := func(p prepared) {
@@ -469,6 +492,9 @@ func (s *Service) dispatchCalls(c *llm.Context, calls []llm.ToolCall) {
 		if rc != nil {
 			rc.cancel()
 			defer close(rc.done)
+		}
+		if p.ok && !p.reg.options.CancelOnInterruption {
+			defer s.broadcast(func() frames.Frame { return frames.NewBackgroundWorkFinishedFrame(p.call.ID) })
 		}
 
 		if byLLM {

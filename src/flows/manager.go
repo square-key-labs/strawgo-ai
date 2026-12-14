@@ -5,6 +5,8 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"runtime"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -41,6 +43,7 @@ type Config struct {
 	ContextStrategy ContextStrategy
 	GlobalFunctions []Function
 	Actions         map[string]ActionHandler
+	OnNodeEntered   func(m *Manager, entered NodeEntered)
 }
 
 type functionTable struct {
@@ -95,6 +98,7 @@ type Manager struct {
 	strategy ContextStrategy
 	globals  []Function
 	state    *State
+	entered  func(m *Manager, entered NodeEntered)
 
 	ctx    context.Context
 	cancel context.CancelFunc
@@ -127,6 +131,7 @@ type Manager struct {
 	initialized atomic.Bool
 	hookStarted atomic.Bool
 	warnedHook  atomic.Bool
+	callbackG   atomic.Uint64
 }
 
 func NewManager(cfg Config) (*Manager, error) {
@@ -163,6 +168,7 @@ func NewManager(cfg Config) (*Manager, error) {
 		context:    cfg.Context,
 		strategy:   cfg.ContextStrategy,
 		globals:    append([]Function(nil), cfg.GlobalFunctions...),
+		entered:    cfg.OnNodeEntered,
 		state:      NewState(),
 		ctx:        ctx,
 		cancel:     cancel,
@@ -243,11 +249,11 @@ func (m *Manager) SetNode(ctx context.Context, node *Node) error {
 	if slot, ok := ctx.Value(handlerKey{}).(*handlerSlot); ok && slot.m == m && slot.capture(node) {
 		return nil
 	}
-	if m.inWorker(ctx) {
-		m.enqueue(func(ctx context.Context) error { return m.setNode(ctx, node) }, false)
+	if m.inWorker(ctx) || m.inCallback() {
+		m.enqueue(func(ctx context.Context) error { return m.setNode(ctx, node, "") }, false)
 		return nil
 	}
-	done := m.enqueue(func(ctx context.Context) error { return m.setNode(ctx, node) }, true)
+	done := m.enqueue(func(ctx context.Context) error { return m.setNode(ctx, node, "") }, true)
 	select {
 	case err := <-done:
 		return err
@@ -258,6 +264,9 @@ func (m *Manager) SetNode(ctx context.Context, node *Node) error {
 
 func (m *Manager) Close() {
 	m.cancel()
+	if m.inCallback() {
+		return
+	}
 	m.jobsMu.Lock()
 	started := m.started
 	m.jobsMu.Unlock()
@@ -390,8 +399,50 @@ func (m *Manager) scheduleTransition(p pendingTransition) {
 			return nil
 		}
 		logger.Debug("[flows] %s transitions to %s", p.function, p.next.Name)
-		return m.setNode(ctx, p.next)
+		return m.setNode(ctx, p.next, p.function)
 	}, false)
+}
+
+func (m *Manager) notifyEntered(entered NodeEntered) {
+	if m.entered == nil {
+		return
+	}
+	m.callbackG.Store(goroutineID())
+	defer m.callbackG.Store(0)
+	m.entered(m, entered)
+}
+
+func (m *Manager) inCallback() bool {
+	g := m.callbackG.Load()
+	return g != 0 && g == goroutineID()
+}
+
+func goroutineID() uint64 {
+	var buf [64]byte
+	s := strings.TrimPrefix(string(buf[:runtime.Stack(buf[:], false)]), "goroutine ")
+	id, _ := strconv.ParseUint(s[:strings.IndexByte(s, ' ')], 10, 64)
+	return id
+}
+
+func nodeEnteredFrame(e NodeEntered) *frames.FlowNodeEnteredFrame {
+	f := frames.NewFlowNodeEnteredFrame(e.Node)
+	f.PreviousNode = e.PreviousNode
+	f.Function = e.Function
+	f.NodeMetadata = jsonObject(e.Metadata, "metadata", e.Node)
+	f.FunctionMetadata = jsonObject(e.FunctionMetadata, "function metadata", e.Node)
+	f.Parent = e.Parent
+	return f
+}
+
+func jsonObject(v map[string]any, field, node string) map[string]any {
+	if v == nil {
+		return nil
+	}
+	if _, err := json.Marshal(v); err != nil {
+		logger.Warn("[flows] node %q: %s is not JSON, so it is left out of the node-entered frame: %v", node, field, err)
+		return nil
+	}
+	return v
 }
 
 func checkFunction(where string, f Function) error {
@@ -425,18 +476,18 @@ func (m *Manager) buildTable(name string, n *Node) (*functionTable, []llm.Functi
 	return &functionTable{node: name, fns: fns}, schemas, nil
 }
 
-func (m *Manager) setNode(ctx context.Context, node *Node) error {
+func (m *Manager) setNode(ctx context.Context, node *Node, via string) error {
 	name := node.Name
 	if name == "" {
 		name = fmt.Sprintf("node-%d", m.nodeSeq.Add(1))
 	}
-	if err := m.prepareAndSet(ctx, name, node); err != nil {
+	if err := m.prepareAndSet(ctx, name, node, via); err != nil {
 		return fmt.Errorf("flows: set node %q: %w", name, err)
 	}
 	return nil
 }
 
-func (m *Manager) prepareAndSet(ctx context.Context, name string, node *Node) error {
+func (m *Manager) prepareAndSet(ctx context.Context, name string, node *Node, via string) error {
 	m.pendingMu.Lock()
 	clear(m.pending)
 	m.pendingMu.Unlock()
@@ -466,6 +517,10 @@ func (m *Manager) prepareAndSet(ctx context.Context, name string, node *Node) er
 		return err
 	}
 
+	entered := NodeEntered{Node: name, Function: via, Metadata: n.Metadata, Parent: n.parent}
+	if via != "" {
+		entered.FunctionMetadata = m.table.Load().fns[via].Metadata
+	}
 	table.gen = m.generation.Add(1)
 	m.swapFunctions(table)
 
@@ -478,8 +533,14 @@ func (m *Manager) prepareAndSet(ctx context.Context, name string, node *Node) er
 	}
 
 	m.currentMu.Lock()
+	entered.PreviousNode = m.current
 	m.current = name
 	m.currentMu.Unlock()
+
+	m.notifyEntered(entered)
+	if err := m.task.QueueFrames([]frames.Frame{nodeEnteredFrame(entered)}); err != nil {
+		return err
+	}
 
 	if !n.WaitForUser {
 		if err := m.task.QueueFrames([]frames.Frame{frames.NewLLMRunFrame()}); err != nil {

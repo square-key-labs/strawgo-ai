@@ -855,3 +855,41 @@ func TestNewRejectsTheSameServiceAsFrontendAndBackend(t *testing.T) {
 	}()
 	New(svc, svc)
 }
+
+func TestDelegationIsBackgroundWork(t *testing.T) {
+	release := make(chan struct{})
+	frontend := &fakeLLM{name: "fast", fn: delegatingFrontend("{}", "Let me check.", "It is 21 degrees.")}
+	backend := &fakeLLM{name: "slow", fn: func(ctx context.Context, _ llm.Snapshot) ([]llm.Event, error) {
+		select {
+		case <-release:
+		case <-ctx.Done():
+		}
+		return say("21 degrees"), nil
+	}}
+	b := runBot(t, newPair(frontend, backend))
+	work := func(fs []frames.Frame) []string {
+		var out []string
+		for _, f := range fs {
+			switch w := f.(type) {
+			case *frames.BackgroundWorkStartedFrame:
+				out = append(out, "started "+w.WorkID)
+			case *frames.BackgroundWorkFinishedFrame:
+				out = append(out, "finished "+w.WorkID)
+			}
+		}
+		return out
+	}
+
+	b.userSays("What is the weather?")
+	b.waitFor("the work to start", func() bool { return len(work(b.upstream())) == 1 })
+	close(release)
+	b.waitFor("the relayed answer", func() bool { return strings.Contains(b.said(), "21 degrees") })
+	b.waitFor("the work to finish", func() bool { return len(work(b.upstream())) == 2 })
+	want := []string{"started d1", "finished d1"}
+	if got := work(b.upstream()); !slices.Equal(got, want) {
+		t.Fatalf("upstream work = %q", got)
+	}
+	if got := work(b.downstream()); !slices.Equal(got, want) {
+		t.Fatalf("downstream work = %q", got)
+	}
+}

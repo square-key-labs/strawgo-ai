@@ -129,17 +129,10 @@ Differences from a server session:
 
 ## Driving another bot: the RTVI client serializer
 
-`serializers.NewRTVIClientSerializer()` makes your bot act as an [RTVI](rtvi.md) client. It sends audio as `raw-audio` JSON messages and turns the remote bot's RTVI messages into frames:
+`serializers.NewRTVIClientSerializer()` makes your bot act as an [RTVI](rtvi.md) client. It sends audio as `raw-audio` JSON messages and hands every RTVI message from the remote bot to your pipeline as an `InputTransportMessageFrame` whose `Message` is the decoded JSON object (`label`, `type`, `data`, ...). Read `type` and `data` in a processor to follow what the bot does.
 
-| Remote message | Frame in your pipeline |
-| --- | --- |
-| `bot-llm-started`, `bot-llm-text`, `bot-llm-stopped` | `LLMFullResponseStartFrame`, `LLMTextFrame`, `LLMFullResponseEndFrame` |
-| `bot-tts-text` | `TTSTextFrame` |
-| `bot-started-speaking`, `bot-stopped-speaking` | `BotStartedSpeakingFrame`, `BotStoppedSpeakingFrame` |
-| `bot-interrupted` | `InterruptionFrame` |
-| `user-transcription` | `TranscriptionFrame` or `InterimTranscriptionFrame` |
-| `llm-function-call-in-progress`, `llm-function-call-stopped` | function call frames |
-| `bot-llm-marker` | `LLMMarkerResponseFrame` |
+- The bot's reports never become your pipeline's own frames. A remote `bot-interrupted` does not interrupt your pipeline, and a remote `bot-started-speaking` is not your output starting.
+- All of them are one kind of frame, so they reach your processors in the order the bot sent them.
 
 It only sends outgoing transport messages that are RTVI messages (`"label": "rtvi-ai"`). This is useful for test harnesses that play recorded user audio into a bot under test and check what it says:
 

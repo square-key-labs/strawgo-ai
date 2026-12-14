@@ -112,7 +112,7 @@ These apply to `ServerConfig.Params` and `ClientConfig.Params`. Zero durations g
 | `NewInputFilter` | `func() filter.Filter` | none | Builds an input filter per session. Overrides `InputFilter`. |
 | `AudioOutMixer` | `AudioMixer` (`mixer.Mixer`) | none | Mixer used when `OutputMixer` is nil. |
 | `OutputMixer` | `mixer.Mixer` | none | Mixes background audio into everything sent to the caller, including silence. Controlled by `MixerEnableFrame` and `MixerUpdateSettingsFrame`. |
-| `InputFilter` | `filter.Filter` | none | Filters caller audio (for example a noise gate) before analysis and before it enters the pipeline. Controlled by `FilterEnableFrame` and `FilterUpdateSettingsFrame`. |
+| `InputFilter` | `filter.Filter` | none | Filters caller audio (for example a noise gate) before analysis and before it enters the pipeline. Controlled by `FilterEnableFrame` and `FilterUpdateSettingsFrame`. If `Start` returns an error, the session pushes one non-fatal `ErrorFrame` and passes audio through unfiltered for the rest of the call. |
 | `AudioInNative` | `bool` | false | Ask the serializer to deliver caller audio in its wire codec (for example mu-law) without decoding. Needs a `NativeAudioSerializer`. |
 | `AudioOutNative` | `bool` | false | Send TTS audio that is already in the wire codec and rate straight to the wire, without transcoding. Ignored when a mixer is set or audio is multi-channel. |
 | `AudioOutEndSilence` | `time.Duration` | 0 | On `EndFrame`, send this much silence after the last audio (when no playback acknowledgement is used). |
@@ -250,7 +250,7 @@ The handler is an `http.Handler` that implements a small signalling API: POST an
 | `AudioInAnalyzer` | `transports.AudioInputAnalyzer` | none | Analyzes caller audio; may emit frames. One value is shared by every session; prefer `NewAudioInAnalyzer`. |
 | `NewAudioInAnalyzer` | `func() transports.AudioInputAnalyzer` | none | Builds an analyzer per session. Overrides `AudioInAnalyzer`. |
 | `NewOutputMixer` | `func() mixer.Mixer` | none | Builds an output mixer per session. Overrides `AudioOutMixer`. |
-| `InputFilter` | `filter.Filter` | none | Filters decoded caller audio before analysis and before it enters the pipeline. Controlled by `FilterEnableFrame` and `FilterUpdateSettingsFrame` sent downstream through `Input()`, and stopped on `EndFrame` or `CancelFrame`. One value is shared by every session; prefer `NewInputFilter`. |
+| `InputFilter` | `filter.Filter` | none | Filters decoded caller audio before analysis and before it enters the pipeline. Controlled by `FilterEnableFrame` and `FilterUpdateSettingsFrame` sent downstream through `Input()`, and stopped on `EndFrame` or `CancelFrame`. If `Start` returns an error, the session pushes one non-fatal `ErrorFrame` and passes audio through unfiltered for the rest of the call. One value is shared by every session; prefer `NewInputFilter`. |
 | `NewInputFilter` | `func() filter.Filter` | none | Builds an input filter per session. Overrides `InputFilter`. |
 | `AudioOutMixer` | `transports.AudioMixer` | none | Mixes into outgoing audio. One value is shared by every session; prefer `NewOutputMixer`. |
 | `DisableAudioOutSilence` | `bool` | false | By default silence is sent while the bot is quiet; set true to send nothing. |

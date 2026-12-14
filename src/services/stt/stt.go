@@ -3,6 +3,7 @@ package stt
 import (
 	"context"
 	"fmt"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -23,6 +24,12 @@ type Transcript struct {
 	Final     bool
 	Finalized bool
 	Language  string
+	Runs      []SpeakerRun
+}
+
+type SpeakerRun struct {
+	Speaker string
+	Text    string
 }
 
 type Sink interface {
@@ -45,8 +52,16 @@ type Finalizer interface {
 	Finalize()
 }
 
+type RequestFinalizer interface {
+	Finalize() bool
+}
+
 type SettingsApplier interface {
 	ApplySettings(settings frames.STTSettings) error
+}
+
+type SettingsDeltaApplier interface {
+	ApplySettingsDelta(delta frames.STTSettings) error
 }
 
 type Options struct {
@@ -88,6 +103,17 @@ type Base struct {
 	ttfbTimer    *time.Timer
 
 	pendingAudioBytes atomic.Int64
+
+	finalizeMu        sync.Mutex
+	finalizeRequested bool
+	finalizeStale     bool
+	finalizeAnswered  bool
+
+	transformsMu sync.RWMutex
+	transforms   []*textTransform
+
+	speakersMu sync.Mutex
+	speakers   map[string]*frames.TranscriptionSpeaker
 }
 
 func NewStreaming(name string, provider StreamingProvider, opts Options) *Base {
@@ -133,7 +159,10 @@ func (b *Base) UpdateSettings(delta frames.STTSettings) error {
 	b.settings = b.settings.Merge(delta)
 	current := b.settings
 	b.settingsMu.Unlock()
-	if applier, ok := b.provider().(SettingsApplier); ok {
+	switch applier := b.provider().(type) {
+	case SettingsDeltaApplier:
+		return applier.ApplySettingsDelta(delta)
+	case SettingsApplier:
 		return applier.ApplySettings(current)
 	}
 	return nil
@@ -156,6 +185,27 @@ func (b *Base) SampleRate() int {
 		return rate
 	}
 	return DefaultSampleRate
+}
+
+func (b *Base) RequestFinalize() {
+	b.finalizeMu.Lock()
+	b.finalizeRequested, b.finalizeStale = true, false
+	b.finalizeMu.Unlock()
+}
+
+func (b *Base) acceptFinalized(confirmationOnly bool) bool {
+	b.finalizeMu.Lock()
+	defer b.finalizeMu.Unlock()
+	switch {
+	case b.finalizeRequested:
+		b.finalizeRequested, b.finalizeAnswered = false, true
+	case b.finalizeStale:
+		b.finalizeStale = false
+		return false
+	case confirmationOnly || b.finalizeAnswered:
+		return false
+	}
+	return true
 }
 
 func (b *Base) Muted() bool {
@@ -212,6 +262,9 @@ func (b *Base) HandleFrame(ctx context.Context, frame frames.Frame, direction fr
 		}
 	case *frames.STTMuteFrame:
 		b.muted.Store(f.Mute)
+		if f.Mute && b.segmented != nil {
+			b.segmented.dropPreroll()
+		}
 		return nil
 	case *frames.STTUpdateSettingsFrame:
 		if f.Service != nil && f.Service.Name() != b.Name() {
@@ -288,6 +341,10 @@ func (b *Base) userStarted() {
 		return
 	}
 	b.userSpeaking = true
+	b.finalizeMu.Lock()
+	b.finalizeStale = b.finalizeRequested
+	b.finalizeRequested, b.finalizeAnswered = false, false
+	b.finalizeMu.Unlock()
 	b.cancelTTFB()
 	if b.segmented != nil {
 		b.segmented.begin()
@@ -300,7 +357,16 @@ func (b *Base) userStopped(speechEnd time.Time) {
 	}
 	b.userSpeaking = false
 	b.armTTFB(speechEnd)
-	if finalizer, ok := b.stream.(Finalizer); ok {
+	switch finalizer := b.stream.(type) {
+	case RequestFinalizer:
+		b.RequestFinalize()
+		if !finalizer.Finalize() {
+			b.finalizeMu.Lock()
+			b.finalizeRequested = false
+			b.finalizeMu.Unlock()
+		}
+	case Finalizer:
+		b.RequestFinalize()
 		finalizer.Finalize()
 	}
 	if b.segmented != nil {
@@ -403,22 +469,100 @@ type sink struct {
 
 func (s sink) Transcript(t Transcript) {
 	if t.Text == "" {
+		if t.Final && t.Finalized && s.b.acceptFinalized(true) {
+			s.b.onFinal(t)
+			_ = s.b.PushFrame(frames.NewTranscriptionFinalizedFrame(), frames.Downstream)
+		}
 		return
 	}
 	if !t.Final {
-		f := frames.NewInterimTranscriptionFrame(t.Text, "")
+		f := frames.NewInterimTranscriptionFrame(s.b.transformText(t.Text, TranscriptionInterim), "")
 		f.Language = t.Language
 		_ = s.b.PushFrame(f, frames.Downstream)
 		return
 	}
-	f := frames.NewTranscriptionFrame(t.Text, true)
-	f.Language = t.Language
+	finalized := t.Finalized && s.b.acceptFinalized(false)
+	runs := t.Runs
+	if len(runs) == 0 {
+		runs = []SpeakerRun{{Text: t.Text}}
+	}
 	s.b.onFinal(t)
 	s.b.emitUsage()
-	_ = s.b.PushFrame(f, frames.Downstream)
+	for i, run := range runs {
+		f := frames.NewTranscriptionFrame(s.b.transformText(run.Text, TranscriptionFinal), true)
+		f.Language = t.Language
+		f.Finalized = finalized && i == len(runs)-1
+		f.Speaker = s.b.speaker(run.Speaker)
+		_ = s.b.PushFrame(f, frames.Downstream)
+	}
+}
+
+func (b *Base) speaker(label string) *frames.TranscriptionSpeaker {
+	if label == "" {
+		return nil
+	}
+	b.speakersMu.Lock()
+	defer b.speakersMu.Unlock()
+	if sp, ok := b.speakers[label]; ok {
+		return sp
+	}
+	if b.speakers == nil {
+		b.speakers = map[string]*frames.TranscriptionSpeaker{}
+	}
+	sp := &frames.TranscriptionSpeaker{Label: label, Number: len(b.speakers) + 1}
+	b.speakers[label] = sp
+	return sp
+}
+
+type Word struct {
+	Text    string
+	Speaker string
+}
+
+func SpeakerRuns(transcript string, words []Word) []SpeakerRun {
+	if transcript == "" || len(words) == 0 {
+		return nil
+	}
+	type boundary struct {
+		speaker string
+		start   int
+	}
+	var bounds []boundary
+	cursor := 0
+	for _, w := range words {
+		if w.Speaker == "" || w.Text == "" {
+			return nil
+		}
+		i := strings.Index(transcript[cursor:], w.Text)
+		if i < 0 {
+			return nil
+		}
+		start := cursor + i
+		switch {
+		case len(bounds) == 0:
+			bounds = append(bounds, boundary{w.Speaker, 0})
+		case w.Speaker != bounds[len(bounds)-1].speaker:
+			bounds = append(bounds, boundary{w.Speaker, start})
+		}
+		cursor = start + len(w.Text)
+	}
+	var runs []SpeakerRun
+	for i, bd := range bounds {
+		end := len(transcript)
+		if i+1 < len(bounds) {
+			end = bounds[i+1].start
+		}
+		if text := strings.TrimSpace(transcript[bd.start:end]); text != "" {
+			runs = append(runs, SpeakerRun{Speaker: bd.speaker, Text: text})
+		}
+	}
+	return runs
 }
 
 func (s sink) Push(frame frames.Frame, direction frames.FrameDirection) {
+	if direction == frames.Downstream {
+		s.b.transformFrame(frame)
+	}
 	_ = s.b.PushFrame(frame, direction)
 }
 

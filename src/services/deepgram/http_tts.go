@@ -12,6 +12,7 @@ import (
 	"strings"
 
 	"github.com/square-key-labs/strawgo-ai/src/frames"
+	"github.com/square-key-labs/strawgo-ai/src/services/httpclient"
 	"github.com/square-key-labs/strawgo-ai/src/services/tts"
 )
 
@@ -63,7 +64,7 @@ func NewHTTPTTSService(config HTTPTTSConfig) *HTTPTTSService {
 	}
 	client := config.HTTPClient
 	if client == nil {
-		client = &http.Client{}
+		client = httpclient.Default()
 	}
 	settings := frames.TTSSettings{Voice: voice}
 	if config.Speed > 0 {

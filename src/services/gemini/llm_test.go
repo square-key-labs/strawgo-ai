@@ -1,7 +1,9 @@
 package gemini
 
 import (
+	"context"
 	"errors"
+	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -221,5 +223,92 @@ func TestGeminiHTTPErrorIsClassified(t *testing.T) {
 				t.Fatalf("category = %q, want %q", got, tc.category)
 			}
 		})
+	}
+}
+
+func TestGeminiThinkingDefaults(t *testing.T) {
+	level := func(level string) map[string]any { return map[string]any{"thinkingLevel": level} }
+	for _, tc := range []struct {
+		name  string
+		cfg   ProviderConfig
+		model string
+		want  map[string]any
+	}{
+		{"gemini 4 carbon", ProviderConfig{}, "gemini-4-carbon", level("low")},
+		{"gemini 4 hydrogen by resource path", ProviderConfig{}, "publishers/google/models/gemini-4-hydrogen", level("low")},
+		{"gemini 4 neon", ProviderConfig{}, "gemini-4-neon", level("low")},
+		{"gemini 4 argon", ProviderConfig{}, "gemini-4-argon", level("low")},
+		{"versioned 2.5 flash-lite", ProviderConfig{}, "gemini-2.5-flash-lite-001", map[string]any{"thinkingBudget": float64(0)}},
+		{"2.5 flash served as 3.5 flash-lite", ProviderConfig{}, "gemini-2.5-flash-001", level("minimal")},
+		{"2.5 pro served as 3.8 flash", ProviderConfig{}, "models/gemini-2.5-pro", level("low")},
+		{"3.6 flash", ProviderConfig{}, "gemini-3.6-flash", level("minimal")},
+		{"unlisted model", ProviderConfig{}, "gemini-flash-latest", nil},
+		{"explicit setting wins", ProviderConfig{Thinking: &Thinking{Level: "high"}}, "gemini-4-carbon", level("high")},
+		{"provider default kept", ProviderConfig{UseProviderThinkingDefault: true}, "gemini-4-carbon", nil},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			srv, _, bodies := newGeminiSSEServer(t, `{"candidates":[{"content":{"parts":[{"text":"ok"}]},"finishReason":"STOP"}]}`)
+			cfg := tc.cfg
+			cfg.URL = func(string) string { return srv.URL }
+			if _, err := streamAll(t, NewProvider(cfg), llm.NewContext(llm.User("x")).Snapshot(), llm.Settings{Model: tc.model}); err != nil {
+				t.Fatal(err)
+			}
+			gen, _ := (<-bodies)["generationConfig"].(map[string]any)
+			got, _ := gen["thinkingConfig"].(map[string]any)
+			if fmt.Sprint(got) != fmt.Sprint(tc.want) {
+				t.Fatalf("thinkingConfig = %v, want %v", got, tc.want)
+			}
+		})
+	}
+}
+
+func TestGeminiTrailingUserMessage(t *testing.T) {
+	for _, tc := range []struct {
+		model  string
+		inject bool
+	}{
+		{"gemini-2.5-flash", true},
+		{"gemini-2.5-pro-001", true},
+		{"gemini-3.6-flash", true},
+		{"gemini-2.5-flash-lite", false},
+		{"gemini-3.1-pro-preview", false},
+	} {
+		t.Run(tc.model, func(t *testing.T) {
+			p := NewProvider(ProviderConfig{})
+			contents, _ := p.BuildRequest(llm.NewContext(llm.User("hi"), llm.Assistant("hello")).Snapshot(), llm.Settings{Model: tc.model})["contents"].([]Content)
+			last := contents[len(contents)-1]
+			if injected := last.Role == "user" && last.Parts[0].Text == "."; injected != tc.inject || len(contents) != 2+map[bool]int{true: 1}[tc.inject] {
+				t.Fatalf("contents = %+v", contents)
+			}
+		})
+	}
+}
+
+func TestGeminiRunInferenceSkipsThoughts(t *testing.T) {
+	srv, _, _ := newGeminiSSEServer(t, `{"candidates":[{"content":{"parts":[{"text":"pondering","thought":true},{"text":"answer"},{"text":" text"}]},"finishReason":"STOP"}]}`)
+	svc := NewLLMService(LLMConfig{APIKey: "k", Model: "gemini-3.6-flash", BaseURL: srv.URL, Thinking: &Thinking{IncludeThoughts: true}})
+	got, err := svc.RunInference(context.Background(), llm.NewContext(llm.User("x")).Snapshot(), llm.Settings{})
+	if err != nil || got != "answer text" {
+		t.Fatalf("got %q, err %v", got, err)
+	}
+}
+
+func TestGeminiProviderModelDefaultsFollowConfiguredModel(t *testing.T) {
+	srv, _, bodies := newGeminiSSEServer(t, `{"candidates":[{"content":{"parts":[{"text":"ok"}]},"finishReason":"STOP"}]}`)
+	url := func(string) string { return srv.URL }
+
+	if _, err := streamAll(t, NewProvider(ProviderConfig{Model: "gemini-3.6-flash", URL: url}), llm.Snapshot{Messages: []llm.Message{llm.User("hi")}}, llm.Settings{}); err != nil {
+		t.Fatal(err)
+	}
+	if gen, _ := (<-bodies)["generationConfig"].(map[string]any); gen["thinkingConfig"] == nil {
+		t.Fatalf("no thinking default for the configured model: %v", gen)
+	}
+
+	snap := llm.Snapshot{Messages: []llm.Message{llm.User("hi"), llm.Assistant("prefill")}}
+	if _, err := streamAll(t, NewProvider(ProviderConfig{Model: "gemini-3-flash-preview", URL: url}), snap, llm.Settings{}); err != nil {
+		t.Fatal(err)
+	}
+	if contents, _ := (<-bodies)["contents"].([]any); len(contents) != 2 {
+		t.Fatalf("contents = %v", contents)
 	}
 }

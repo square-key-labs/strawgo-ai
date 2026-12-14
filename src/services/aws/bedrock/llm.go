@@ -28,6 +28,7 @@ const (
 	ExtraAdditionalModelRequestFields = "additional_model_request_fields"
 	ExtraStopSequences                = "stop_sequences"
 	ExtraLatency                      = "latency"
+	ExtraServiceTier                  = "service_tier"
 	ExtraPromptCaching                = "enable_prompt_caching"
 )
 
@@ -51,6 +52,7 @@ type LLMConfig struct {
 	MaxTokens                    int
 	StopSequences                []string
 	Latency                      string
+	ServiceTier                  string
 	EnablePromptCaching          bool
 	AdditionalModelRequestFields map[string]any
 }
@@ -60,6 +62,7 @@ type Provider struct {
 	model   string
 	stops   []string
 	latency string
+	tier    string
 	caching bool
 	extra   map[string]any
 }
@@ -87,6 +90,7 @@ func NewProviderWithClient(client *bedrockruntime.Client, cfg LLMConfig) *Provid
 		model:   model,
 		stops:   cfg.StopSequences,
 		latency: cfg.Latency,
+		tier:    cfg.ServiceTier,
 		caching: cfg.EnablePromptCaching,
 		extra:   cfg.AdditionalModelRequestFields,
 	}
@@ -298,6 +302,10 @@ func (p *Provider) buildInput(snapshot llm.Snapshot, settings llm.Settings) (*be
 	if v, ok := settings.Extra[ExtraLatency].(string); ok {
 		latency = v
 	}
+	tier := p.tier
+	if v, ok := settings.Extra[ExtraServiceTier].(string); ok {
+		tier = v
+	}
 
 	system, messages, hasToolContent := convertMessages(snapshot.Messages, settings.SystemInstruction)
 	if needsTrailingUser(model) && len(messages) > 0 && messages[len(messages)-1].Role == types.ConversationRoleAssistant {
@@ -327,6 +335,9 @@ func (p *Provider) buildInput(snapshot llm.Snapshot, settings llm.Settings) (*be
 	}
 	if latency == string(types.PerformanceConfigLatencyStandard) || latency == string(types.PerformanceConfigLatencyOptimized) {
 		input.PerformanceConfig = &types.PerformanceConfiguration{Latency: types.PerformanceConfigLatency(latency)}
+	}
+	if tier != "" {
+		input.ServiceTier = &types.ServiceTier{Type: types.ServiceTierType(tier)}
 	}
 	if fields := p.additionalFields(settings.Extra); len(fields) > 0 {
 		input.AdditionalModelRequestFields = document.NewLazyDocument(fields)
@@ -368,7 +379,7 @@ func (p *Provider) additionalFields(extra map[string]any) map[string]any {
 	}
 	for k, v := range extra {
 		switch k {
-		case ExtraPromptCaching, ExtraLatency, ExtraStopSequences:
+		case ExtraPromptCaching, ExtraLatency, ExtraServiceTier, ExtraStopSequences:
 		case ExtraAdditionalModelRequestFields:
 			if m, ok := v.(map[string]any); ok {
 				for mk, mv := range m {

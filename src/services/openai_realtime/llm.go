@@ -66,6 +66,7 @@ type TurnDetection struct {
 	Threshold         float64
 	PrefixPaddingMs   int
 	SilenceDurationMs int
+	IdleTimeoutMs     int
 	Eagerness         string
 	CreateResponse    *bool
 	InterruptResponse *bool
@@ -210,14 +211,7 @@ func (s *LLMService) HandleFrame(ctx context.Context, frame frames.Frame, direct
 		}
 		return nil
 	case *frames.LLMMessagesAppendFrame:
-		if items := messageItems(f.Messages); len(items) > 0 && s.socket.Ready() {
-			for _, it := range items {
-				s.send(map[string]any{"type": "conversation.item.create", "item": it})
-			}
-			if f.RunLLM {
-				s.createResponse()
-			}
-		}
+		s.appendMessages(f.Messages)
 	case *frames.LLMSetToolsFrame:
 		s.mu.Lock()
 		s.tools = f.Tools
@@ -277,6 +271,7 @@ func (s *LLMService) onDisconnect(error) {
 	s.conversationSetup = false
 	s.responseActive = false
 	s.responseOwed = false
+	s.resultsAwaiting = false
 	s.current = nil
 	s.openCalls = make(map[string]string)
 	s.mu.Unlock()
@@ -384,6 +379,9 @@ func (td *TurnDetection) wire() map[string]any {
 	if td.SilenceDurationMs != 0 {
 		out["silence_duration_ms"] = td.SilenceDurationMs
 	}
+	if td.IdleTimeoutMs != 0 {
+		out["idle_timeout_ms"] = td.IdleTimeoutMs
+	}
 	return out
 }
 
@@ -455,6 +453,22 @@ func (s *LLMService) handleContext(c *llm.Context, direction frames.FrameDirecti
 	}
 }
 
+func (s *LLMService) appendMessages(msgs []llm.Message) {
+	items := conversationItems(msgs)
+	s.mu.Lock()
+	ready := s.conversationSetup && s.socket.Ready() && len(items) > 0
+	if ready {
+		s.resultsAwaiting = true
+	}
+	s.mu.Unlock()
+	if !ready {
+		return
+	}
+	for _, it := range items {
+		s.send(map[string]any{"type": "conversation.item.create", "item": it})
+	}
+}
+
 func (s *LLMService) createResponse() {
 	if !s.socket.Ready() {
 		s.mu.Lock()
@@ -490,6 +504,7 @@ func (s *LLMService) handleInterruption() {
 	s.mu.Lock()
 	active := s.responseActive
 	s.responseOwed = false
+	s.resultsAwaiting = false
 	item := s.current
 	s.current = nil
 	s.mu.Unlock()
@@ -757,13 +772,16 @@ func leadingSystem(msgs []llm.Message) string {
 }
 
 func messageItems(msgs []llm.Message) []map[string]any {
+	i := 0
+	for i < len(msgs) && (msgs[i].Role == llm.RoleSystem || msgs[i].Role == llm.RoleDeveloper) {
+		i++
+	}
+	return conversationItems(msgs[i:])
+}
+
+func conversationItems(msgs []llm.Message) []map[string]any {
 	var items []map[string]any
-	leading := true
 	for _, m := range msgs {
-		if leading && (m.Role == llm.RoleSystem || m.Role == llm.RoleDeveloper) {
-			continue
-		}
-		leading = false
 		for _, c := range m.ToolCalls() {
 			args := string(c.Arguments)
 			if args == "" {

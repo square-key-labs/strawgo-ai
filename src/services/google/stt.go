@@ -10,6 +10,7 @@ import (
 	"io"
 	"net/http"
 	"strings"
+	"sync"
 	"time"
 
 	"cloud.google.com/go/auth"
@@ -54,6 +55,7 @@ type STTConfig struct {
 	Model           string
 	Languages       []string
 	SampleRate      int
+	Encoding        string
 	Adaptation      map[string]any
 	DenoiserConfig  map[string]any
 	Features        map[string]bool
@@ -67,8 +69,12 @@ type STTService struct {
 	creds    *auth.Credentials
 	project  string
 	location string
+	encoding string
 	baseURL  string
 	client   *http.Client
+
+	mu        sync.Mutex
+	languages []string
 }
 
 func NewSTTService(config STTConfig) (*STTService, error) {
@@ -80,7 +86,19 @@ func NewSTTService(config STTConfig) (*STTService, error) {
 	if model == "" {
 		model = DefaultSTTModel
 	}
-	s := &STTService{apiKey: config.APIKey, project: config.ProjectID, location: location, baseURL: config.BaseURL, client: config.HTTPClient}
+	encoding := config.Encoding
+	if encoding == "" {
+		encoding = "LINEAR16"
+	}
+	bytesPerSample, trailingSilence := 2, time.Duration(0)
+	switch encoding {
+	case "LINEAR16":
+	case "MULAW", "ALAW":
+		bytesPerSample, trailingSilence = 1, -1
+	default:
+		return nil, fmt.Errorf("google stt: unsupported audio encoding %q", encoding)
+	}
+	s := &STTService{apiKey: config.APIKey, project: config.ProjectID, location: location, encoding: encoding, baseURL: config.BaseURL, client: config.HTTPClient}
 	if s.client == nil {
 		s.client = &http.Client{Timeout: sttDefaultRecognizeDeadline}
 	}
@@ -128,11 +146,13 @@ func NewSTTService(config STTConfig) (*STTService, error) {
 		extra[STTExtraDenoiserConfig] = config.DenoiserConfig
 	}
 	s.Base = stt.NewSegmented("GoogleSTT", s, stt.Options{
-		Provider:   "google",
-		Settings:   frames.STTSettings{Model: model, Extra: extra},
-		SampleRate: config.SampleRate,
-		TTFSP99:    1570 * time.Millisecond,
-		MaxSegment: 55 * time.Second,
+		Provider:        "google",
+		Settings:        frames.STTSettings{Model: model, Extra: extra},
+		SampleRate:      config.SampleRate,
+		BytesPerSample:  bytesPerSample,
+		TrailingSilence: trailingSilence,
+		TTFSP99:         1570 * time.Millisecond,
+		MaxSegment:      55 * time.Second,
 	})
 	return s, nil
 }
@@ -158,6 +178,19 @@ func sttLanguageCodes(settings frames.STTSettings) []string {
 	return codes
 }
 
+func (s *STTService) ApplySettingsDelta(delta frames.STTSettings) error {
+	_, codes := delta.Extra[STTExtraLanguageCodes]
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	switch {
+	case delta.Language != "":
+		s.languages = []string{delta.Language}
+	case codes:
+		s.languages = nil
+	}
+	return nil
+}
+
 func (s *STTService) request(wav []byte) ([]byte, []string, error) {
 	settings := s.Settings()
 	pcm := wav
@@ -170,10 +203,15 @@ func (s *STTService) request(wav []byte) ([]byte, []string, error) {
 			features[f.field] = v
 		}
 	}
-	languages := sttLanguageCodes(settings)
+	s.mu.Lock()
+	languages := s.languages
+	s.mu.Unlock()
+	if languages == nil {
+		languages = sttLanguageCodes(settings)
+	}
 	cfg := map[string]any{
 		"explicitDecodingConfig": map[string]any{
-			"encoding":          "LINEAR16",
+			"encoding":          s.encoding,
 			"sampleRateHertz":   s.SampleRate(),
 			"audioChannelCount": 1,
 		},

@@ -4,6 +4,7 @@ import (
 	"errors"
 	"sync"
 	"testing"
+	"time"
 
 	"github.com/square-key-labs/strawgo-ai/src/audio/turn"
 	"github.com/square-key-labs/strawgo-ai/src/frames"
@@ -98,5 +99,71 @@ func TestTurnAnalyzerStopStrategyReportsMetricsOnce(t *testing.T) {
 	}
 	if _, ok := reporter.TakeTurnMetrics(); ok {
 		t.Fatal("metrics reported twice")
+	}
+}
+
+func TestTurnAnalyzerStopStrategyAnalyzesOnTranscriptionFinalized(t *testing.T) {
+	mock := &mockTurnAnalyzer{state: turn.TurnComplete}
+	strategy := user_stop.NewTurnAnalyzerUserTurnStopStrategy(mock)
+	if !strategy.ShouldStop(frames.NewTranscriptionFinalizedFrame()) {
+		t.Fatalf("expected a confirmed finalization to be analyzed like a final transcript")
+	}
+}
+
+func TestTurnAnalyzerStopStrategyWaitsForTheFinalizedSpeakerRun(t *testing.T) {
+	mock := &mockTurnAnalyzer{state: turn.TurnComplete}
+	strategy := user_stop.NewTurnAnalyzerUserTurnStopStrategy(mock)
+	if strategy.ShouldStop(speakerRun("hi there", "0", false)) {
+		t.Fatalf("expected the first speaker run to leave the turn open")
+	}
+	if !strategy.ShouldStop(speakerRun("hello", "1", true)) {
+		t.Fatalf("expected the finalized speaker run to end the turn")
+	}
+}
+
+func TestTurnAnalyzerStopStrategyAnalyzesUnfinalizedFinalsAfterAFinalizedTurn(t *testing.T) {
+	mock := &mockTurnAnalyzer{state: turn.TurnComplete}
+	strategy := user_stop.NewTurnAnalyzerUserTurnStopStrategy(mock)
+	if !strategy.ShouldStop(finalizedTranscript("turn one")) {
+		t.Fatalf("expected the finalized transcript to end the first turn")
+	}
+	strategy.Reset()
+	if !strategy.ShouldStop(frames.NewTranscriptionFrame("yes", true)) {
+		t.Fatalf("expected an unfinalized final transcript to be analyzed")
+	}
+}
+
+type orderedAnalyzer struct {
+	mockTurnAnalyzer
+	entered chan struct{}
+	release chan struct{}
+	events  []string
+}
+
+func (a *orderedAnalyzer) AnalyzeEndOfTurn() (turn.EndOfTurnState, *turn.TurnMetrics, error) {
+	close(a.entered)
+	<-a.release
+	a.events = append(a.events, "analyzed")
+	return turn.TurnComplete, nil, nil
+}
+
+func (a *orderedAnalyzer) Clear() { a.events = append(a.events, "cleared") }
+
+func TestTurnAnalyzerStopStrategyResetWaitsForTheRunningAnalysis(t *testing.T) {
+	a := &orderedAnalyzer{entered: make(chan struct{}), release: make(chan struct{})}
+	strategy := user_stop.NewTurnAnalyzerUserTurnStopStrategy(a)
+	strategy.SetWake(func() {})
+	strategy.ShouldStop(frames.NewTranscriptionFrame("hello", true))
+	<-a.entered
+	reset := make(chan struct{})
+	go func() {
+		strategy.Reset()
+		close(reset)
+	}()
+	time.Sleep(20 * time.Millisecond)
+	close(a.release)
+	<-reset
+	if want := []string{"analyzed", "cleared"}; len(a.events) != 2 || a.events[0] != want[0] || a.events[1] != want[1] {
+		t.Fatalf("events = %q, want %q", a.events, want)
 	}
 }

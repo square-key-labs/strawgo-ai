@@ -21,15 +21,18 @@ const (
 )
 
 type UserAggregatorParams struct {
-	Strategies          turns.UserTurnStrategies
-	UserTurnStopTimeout time.Duration
-	UserIdleTimeout     time.Duration
-	OnUserTurnStarted   func()
-	OnUserTurnStopped   func(text string)
-	OnUserIdle          func()
-	OnUserMuteChanged   func(muted bool)
-	OnUserBackchannel   func(text string)
-	EmptyUserTurn       *turns.EmptyUserTurnConfig
+	Strategies                turns.UserTurnStrategies
+	UserTurnStopTimeout       time.Duration
+	UserIdleTimeout           time.Duration
+	UserWaitingTimeout        time.Duration
+	UserIdleOnClientConnected bool
+	OnUserTurnStarted         func()
+	OnUserTurnStopped         func(text string)
+	OnUserIdle                func()
+	OnUserWaiting             func(quietFor time.Duration)
+	OnUserMuteChanged         func(muted bool)
+	OnUserBackchannel         func(text string)
+	EmptyUserTurn             *turns.EmptyUserTurnConfig
 }
 
 type LLMUserAggregator struct {
@@ -89,13 +92,18 @@ func NewLLMUserAggregatorWithParams(c *llm.Context, params UserAggregatorParams)
 	u.idle = NewUserIdleController(params.UserIdleTimeout, func() {
 		_ = u.QueueFrame(newSelfFrame(selfUserIdle, 0, nil), frames.Downstream)
 	})
+	u.idle.SetUserWaiting(params.UserWaitingTimeout, func(quietFor time.Duration) {
+		_ = u.QueueFrame(newSelfFrame(selfUserWaiting, 0, quietFor), frames.Downstream)
+	})
+	u.idle.SetIdleOnClientConnected(params.UserIdleOnClientConnected)
 	return u
 }
 
 func (u *LLMUserAggregator) Stop() error {
+	err := u.BaseProcessor.Stop()
 	u.turn.close()
 	u.idle.Stop()
-	return u.BaseProcessor.Stop()
+	return err
 }
 
 func (u *LLMUserAggregator) UserTurnActive() bool {
@@ -148,7 +156,7 @@ func (u *LLMUserAggregator) HandleFrame(ctx context.Context, frame frames.Frame,
 		if f.IsFinal && strings.TrimSpace(f.Text) != "" {
 			u.AppendToAggregation(f.Text)
 		}
-	case *frames.InterimTranscriptionFrame, *frames.TranslationFrame, *frames.EagerTranscriptionFrame:
+	case *frames.InterimTranscriptionFrame, *frames.TranslationFrame, *frames.EagerTranscriptionFrame, *frames.TranscriptionFinalizedFrame:
 	case *frames.UserBackchannelFrame:
 		if u.params.OnUserBackchannel != nil {
 			u.params.OnUserBackchannel(f.Text)
@@ -178,7 +186,17 @@ func (u *LLMUserAggregator) HandleFrame(ctx context.Context, frame frames.Frame,
 	case *frames.LLMSetToolsFrame:
 		u.applyMessagesFrame(frame)
 		err = u.PushFrame(frame, direction)
-	case *frames.LLMMessagesAppendFrame, *frames.LLMMessagesUpdateFrame, *frames.LLMMessagesTransformFrame, *frames.LLMSetToolChoiceFrame:
+	case *frames.LLMMessagesAppendFrame:
+		if u.realtimeLLM {
+			if u.assistant != nil {
+				u.context.Add(f.Messages...)
+				u.assistant.applied.Store(f, struct{}{})
+			}
+			err = u.PushFrame(frame, frames.Downstream)
+		} else if _, run := u.applyMessagesFrame(frame); run {
+			err = u.pushContext()
+		}
+	case *frames.LLMMessagesUpdateFrame, *frames.LLMMessagesTransformFrame, *frames.LLMSetToolChoiceFrame:
 		if _, run := u.applyMessagesFrame(frame); run {
 			err = u.pushContext()
 		}
@@ -236,6 +254,12 @@ func (u *LLMUserAggregator) handleSelf(f *selfFrame) error {
 			u.params.OnUserIdle()
 		}
 		return u.PushFrame(frames.NewUserIdleTimeoutFrame(), frames.Downstream)
+	case selfUserWaiting:
+		quietFor, _ := f.payload.(time.Duration)
+		if u.params.OnUserWaiting != nil {
+			u.params.OnUserWaiting(quietFor)
+		}
+		return u.BroadcastFrame(nil, func() frames.Frame { return frames.NewUserWaitingFrame(quietFor) })
 	}
 	return nil
 }
@@ -249,7 +273,7 @@ func (u *LLMUserAggregator) updateMute(frame frames.Frame) bool {
 			*frames.VADUserStartedSpeakingFrame, *frames.VADUserStoppedSpeakingFrame,
 			*frames.ProposedUserStartedSpeakingFrame, *frames.ProposedUserStoppedSpeakingFrame,
 			*frames.AudioFrame, *frames.TranscriptionFrame, *frames.InterimTranscriptionFrame,
-			*frames.EagerTranscriptionFrame, *frames.UserBackchannelFrame:
+			*frames.EagerTranscriptionFrame, *frames.TranscriptionFinalizedFrame, *frames.UserBackchannelFrame:
 			suppress = true
 		}
 	}
